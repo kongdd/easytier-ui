@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>EasyTier UI</title>
+  <desc>Six peers connect to each other in a ring and share a central node.</desc>
+  <rect x="96" y="96" width="832" height="832" rx="192" fill="#162646"/>
+  <g fill="#B4F7E8">
+    <path d="M512 272 720 392 720 632 512 752 304 632 304 392Z"
+          fill="none" stroke="#B4F7E8" stroke-opacity=".55" stroke-width="20"/>
+    <path d="M512 272V752 M304 392 720 632 M304 632 720 392"
+          fill="none" stroke="#B4F7E8" stroke-width="28"/>
+    <circle cx="512" cy="272" r="36"/>
+    <circle cx="720" cy="392" r="36"/>
+    <circle cx="720" cy="632" r="36"/>
+    <circle cx="512" cy="752" r="36"/>
+    <circle cx="304" cy="632" r="36"/>
+    <circle cx="304" cy="392" r="36"/>
+    <circle cx="512" cy="512" r="52" fill="#162646" stroke="#B4F7E8" stroke-width="24"/>
+  </g>
+</svg>

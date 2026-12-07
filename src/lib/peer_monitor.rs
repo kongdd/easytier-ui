@@ -17,14 +17,19 @@ pub(super) struct Sample {
 }
 
 impl Sample {
-    fn update(&mut self, snapshot: Option<Snapshot>, punches: Option<punch::Failures>) {
-        self.failed = snapshot.is_none();
+    fn update(&mut self, snapshot: Option<Snapshot>, punches: Option<punch::Failures>) -> bool {
+        let failed = snapshot.is_none();
+        let snapshot = snapshot.filter(|next| Some(next) != self.snapshot.as_deref());
+        let punches = punches.filter(|next| next != self.punches.as_ref());
+        let changed = failed != self.failed || snapshot.is_some() || punches.is_some();
+        self.failed = failed;
         if let Some(snapshot) = snapshot {
             self.snapshot = Some(Arc::new(snapshot));
         }
         if let Some(punches) = punches {
             self.punches = Arc::new(punches);
         }
+        changed
     }
 
     pub(super) fn punch_failures(&self) -> impl Iterator<Item = (u32, &Peer, punch::PunchFailure)> {
@@ -69,9 +74,9 @@ impl Monitor {
                 let Some(sample) = shared.upgrade() else {
                     break;
                 };
-                sample.lock().unwrap().update(snapshot, punches);
+                let changed = sample.lock().unwrap().update(snapshot, punches);
                 drop(sample);
-                if let Some(wake) = &wake {
+                if changed && let Some(wake) = &wake {
                     wake();
                 }
                 if requests.recv_timeout(Duration::from_secs(1))
@@ -92,3 +97,7 @@ impl Monitor {
         let _ = self.refresh.try_send(());
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/peer_monitor.rs"]
+mod tests;

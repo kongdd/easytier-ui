@@ -1,8 +1,5 @@
 use eframe::egui::{self, Color32, Frame, RichText, Stroke};
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::path::Path;
 
 pub const PALE: Color32 = Color32::from_rgb(196, 212, 236);
 pub const MINT: Color32 = Color32::from_rgb(131, 236, 189);
@@ -75,23 +72,37 @@ pub fn primary(label: &str) -> egui::Button<'_> {
         .corner_radius(8)
 }
 
-pub fn field(ui: &mut egui::Ui, label: &str, hint: &str, value: &mut String, password: bool) {
+pub fn field(
+    ui: &mut egui::Ui,
+    label: &str,
+    hint: &str,
+    value: &mut String,
+    password: bool,
+) -> egui::Response {
     let label = ui.label(RichText::new(label).strong());
     ui.scope(|ui| {
         let widgets = &mut ui.visuals_mut().widgets;
         widgets.inactive.bg_stroke = Stroke::new(1.0_f32, INPUT_BORDER);
         widgets.hovered.bg_stroke = Stroke::new(1.0_f32, BLUE);
         widgets.active.corner_radius = 7.into();
-        ui.add_sized(
-            [ui.available_width(), 40.0],
-            egui::TextEdit::singleline(value)
-                .background_color(INPUT_FILL)
-                .hint_text(RichText::new(hint).color(MUTED))
-                .password(password)
-                .margin(10),
-        )
-        .labelled_by(label.id);
-    });
+        let response = ui
+            .add_sized(
+                [ui.available_width(), 40.0],
+                egui::TextEdit::singleline(value)
+                    .background_color(INPUT_FILL)
+                    .hint_text(RichText::new(hint).color(MUTED))
+                    .password(password)
+                    .margin(10),
+            )
+            .labelled_by(label.id);
+        // Password masking does not clear egui's plaintext undo history.
+        if password && let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), response.id) {
+            state.clear_undoer();
+            state.store(ui.ctx(), response.id);
+        }
+        response
+    })
+    .inner
 }
 
 pub fn hint(ui: &mut egui::Ui, text: &str) {
@@ -126,23 +137,39 @@ pub fn notice(ui: &mut egui::Ui, message: &str) {
 }
 
 fn load_font(context: &egui::Context) {
-    #[cfg(target_os = "macos")]
-    let paths = [
-        PathBuf::from("/System/Library/Fonts/STHeiti Medium.ttc"),
-        PathBuf::from("/System/Library/Fonts/Hiragino Sans GB.ttc"),
-    ];
-    #[cfg(windows)]
-    let paths = {
-        let fonts =
-            PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
-                .join("Fonts");
-        [fonts.join("msyh.ttc"), fonts.join("simsun.ttc")]
-    };
-    if let Some(data) = paths.iter().find_map(|path| fs::read(path).ok()) {
+    if let Some(data) = system_font() {
         let mut fonts = egui::FontDefinitions::default();
         let name = "system-cjk".to_owned();
-        fonts.font_data.insert(name.clone(), egui::FontData::from_owned(data).into());
+        fonts.font_data.insert(name.clone(), data.into());
         fonts.families.entry(egui::FontFamily::Proportional).or_default().push(name);
         context.set_fonts(fonts);
     }
+}
+
+#[cfg(target_os = "macos")]
+fn system_font() -> Option<egui::FontData> {
+    use memmap2::Mmap;
+    use std::{fs::File, sync::OnceLock};
+
+    static FONT: OnceLock<Option<Mmap>> = OnceLock::new();
+    let mapped = FONT.get_or_init(|| {
+        ["/System/Library/Fonts/STHeiti Medium.ttc", "/System/Library/Fonts/Hiragino Sans GB.ttc"]
+            .into_iter()
+            .find_map(|path| {
+                let file = File::open(path).ok()?;
+                // SAFETY: These files are on the read-only macOS system volume.
+                unsafe { Mmap::map(&file) }.ok()
+            })
+    });
+    mapped.as_deref().map(egui::FontData::from_static)
+}
+
+#[cfg(windows)]
+fn system_font() -> Option<egui::FontData> {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    let fonts = std::path::PathBuf::from(root).join("Fonts");
+    ["msyh.ttc", "simsun.ttc"]
+        .into_iter()
+        .find_map(|name| std::fs::read(fonts.join(name)).ok())
+        .map(egui::FontData::from_owned)
 }

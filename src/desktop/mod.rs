@@ -1,5 +1,6 @@
 mod peers;
 mod theme;
+mod unlock;
 
 #[cfg(test)]
 #[path = "../../tests/desktop.rs"]
@@ -7,6 +8,7 @@ mod tests;
 
 use easytier_ui::{
     connection::{Connection, Status},
+    login::Login,
     profile::{Draft, ProfileInfo, default_profile, system_hostname},
 };
 use eframe::egui::{self, RichText};
@@ -95,7 +97,7 @@ impl App {
         });
     }
 
-    fn login(&mut self, ui: &mut egui::Ui) {
+    fn connection_page(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.vertical_centered(|ui| {
                 let width = ui.available_width().min(920.0);
@@ -223,25 +225,61 @@ impl App {
             theme::notice(ui, error);
         }
     }
-}
 
-impl eframe::App for App {
-    fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+    fn show(&mut self, context: &egui::Context) {
         if let Err(error) = self.connection.poll() {
             self.error = Some(error.to_string());
         }
         egui::CentralPanel::default().frame(theme::page()).show(context, |ui| {
             if self.connection.status() == Status::Stopped {
-                self.login(ui);
+                self.connection_page(ui);
             } else {
                 self.header(ui);
                 ui.add_space(18.0);
                 self.dashboard(ui);
             }
         });
-        if self.connection.status() != Status::Stopped {
-            context.request_repaint_after(Duration::from_millis(150));
+        if let Some(delay) = connection_poll_delay(self.connection.status()) {
+            context.request_repaint_after(delay);
         }
+    }
+}
+
+fn connection_poll_delay(status: Status) -> Option<Duration> {
+    match status {
+        Status::Stopped => None,
+        // Peer changes already wake the UI. Keep a fallback to detect a Core exit.
+        Status::Running => Some(Duration::from_secs(2)),
+        Status::Checking | Status::Authorizing | Status::Retrying => {
+            Some(Duration::from_millis(150))
+        }
+    }
+}
+
+struct Desktop {
+    app: App,
+    login: Option<unlock::Form>,
+    profile: Option<PathBuf>,
+}
+
+impl Desktop {
+    fn show(&mut self, context: &egui::Context) {
+        if let Some(login) = &mut self.login {
+            if login.show(context) {
+                self.login = None;
+                self.app.error =
+                    self.app.load_profile(self.profile.take()).err().map(|err| err.to_string());
+                context.request_repaint();
+            }
+        } else {
+            self.app.show(context);
+        }
+    }
+}
+
+impl eframe::App for Desktop {
+    fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+        self.show(context);
     }
 }
 
@@ -277,15 +315,15 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         Box::new(move |cc| {
             theme::install(&cc.egui_ctx);
             let context = cc.egui_ctx.clone();
-            let mut app = App {
+            let app = App {
                 connection: Connection::new(core).with_wake(move || context.request_repaint()),
                 draft: Draft { hostname: system_hostname.clone(), ..Draft::default() },
                 selected: None,
                 system_hostname,
                 error: None,
             };
-            app.error = app.load_profile(profile).err().map(|err| err.to_string());
-            Ok(Box::new(app))
+            let login = Some(unlock::Form::new(Login::local()));
+            Ok(Box::new(Desktop { app, login, profile }))
         }),
     )
     .map_err(|err| io::Error::other(err.to_string()))?;
