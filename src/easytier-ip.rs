@@ -37,10 +37,8 @@ fn occupied(
     leases: &[u8],
     reserved: &[(u8, &str)],
 ) -> Result<BTreeMap<u8, String>, Box<dyn Error>> {
-    let mut used: BTreeMap<u8, String> = reserved
-        .iter()
-        .map(|(last, name)| (*last, format!("{name}（预留）")))
-        .collect();
+    let mut used: BTreeMap<u8, String> =
+        reserved.iter().map(|(last, name)| (*last, format!("{name}（预留）"))).collect();
     for &last in leases {
         if !(3..=254).contains(&last) {
             return Err("租约快照包含无效地址".into());
@@ -111,12 +109,8 @@ fn run() -> Result<(), Box<dyn Error>> {
         .and_then(|bytes| Ok(serde_json::from_slice(&bytes)?))
         .map_err(|e| format!("签发器不可用，剩余数量未知，不推荐地址：{e}"))?;
     {
-        let mut locals = peers
-            .iter()
-            .filter(|p| p.cost.eq_ignore_ascii_case("local"));
-        if !locals
-            .next()
-            .is_some_and(|p| p.ipv4 == "10.144.77.2" && p.hostname == "course-issuer")
+        let mut locals = peers.iter().filter(|p| p.cost.eq_ignore_ascii_case("local"));
+        if !locals.next().is_some_and(|p| p.ipv4 == "10.144.77.2" && p.hostname == "course-issuer")
             || locals.next().is_some()
         {
             return Err("不是预期的课堂签发节点，不推荐地址".into());
@@ -146,11 +140,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         {
             return Err("节点快照含控制字符，不推荐地址".into());
         }
-        let cidr = if peer.cidr.is_empty() {
-            "-"
-        } else {
-            &peer.cidr
-        };
+        let cidr = if peer.cidr.is_empty() { "-" } else { &peer.cidr };
         println!(
             "{:<18} {:<32} {:<10} {:<10} {:<10} {:<12} {:<12} {:<8} {}",
             cidr,
@@ -174,8 +164,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     println!(
         "查询时可用：{} 个；最小候选：{}",
         free.len(),
-        free.first()
-            .map_or_else(|| "无".into(), |ip| format!("10.144.77.{ip}"))
+        free.first().map_or_else(|| "无".into(), |ip| format!("10.144.77.{ip}"))
     );
     println!("只读快照，不预留地址；实际领取结果以分配器为准。池内不应有未登记的静态设备。");
     Ok(())

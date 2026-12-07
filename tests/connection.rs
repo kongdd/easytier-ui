@@ -61,10 +61,7 @@ fn saves_a_new_profile_without_overwriting() {
         config["network_identity"]["network_secret"].as_str(),
         Some(draft.password.as_str())
     );
-    assert_eq!(
-        config["peer"][0]["uri"].as_str(),
-        Some("tcp://127.0.0.1:11010")
-    );
+    assert_eq!(config["peer"][0]["uri"].as_str(), Some("tcp://127.0.0.1:11010"));
     let error = draft.save(&path).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
     assert_eq!(fs::read_to_string(path).unwrap(), original);
@@ -75,20 +72,11 @@ fn incomplete_or_invalid_draft_leaves_no_file() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("empty.toml");
     let invalid = [
-        Draft {
-            password: String::new(),
-            ..draft()
-        },
-        Draft {
-            hostname: "node\nname".into(),
-            ..draft()
-        },
+        Draft { password: String::new(), ..draft() },
+        Draft { hostname: "node\nname".into(), ..draft() },
     ];
     for draft in invalid {
-        assert_eq!(
-            draft.save(&path).unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
+        assert_eq!(draft.save(&path).unwrap_err().kind(), io::ErrorKind::InvalidInput);
         assert!(!path.exists());
     }
 }
@@ -97,12 +85,7 @@ fn incomplete_or_invalid_draft_leaves_no_file() {
 fn blank_hostname_uses_the_core_default() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("network.toml");
-    Draft {
-        hostname: " ".into(),
-        ..draft()
-    }
-    .save(&path)
-    .unwrap();
+    Draft { hostname: " ".into(), ..draft() }.save(&path).unwrap();
     assert!(ProfileInfo::read(&path).unwrap().hostname.is_none());
 }
 
@@ -165,7 +148,10 @@ peer:)
     ;;
 stats:show)
     if [ -f punch-error ]; then
-        printf '%s' '[{"name":"peer_rpc_errors","value":"1","labels":{"src_peer_id":"20","dst_peer_id":"10","service_name":"UdpHolePunchRpc","status":"error","method_name":"<Nil>"}}]'
+        printf '%s' '[
+            {"name":"peer_rpc_errors","value":"1","labels":{"src_peer_id":"20","dst_peer_id":"10","service_name":"UdpHolePunchRpc","status":"error","method_name":"<Nil>"}},
+            {"name":"peer_rpc_errors","value":"2","labels":{"src_peer_id":"10","dst_peer_id":"20","service_name":"UdpHolePunchRpc","status":"error","method_name":"select_punch_listener","error_type":"Timeout(Elapsed(()))"}}
+        ]'
     else
         printf '[]'
     fi
@@ -217,13 +203,7 @@ esac
         assert!(connection.snapshot().is_none());
         assert_eq!(connection.status(), Status::Running);
         // Retries must continue even when the window never polls.
-        until(|| {
-            fs::read_to_string(dir.path().join("attempts"))
-                .unwrap()
-                .lines()
-                .count()
-                >= 3
-        });
+        until(|| fs::read_to_string(dir.path().join("attempts")).unwrap().lines().count() >= 3);
 
         fs::remove_file(dir.path().join("offline")).unwrap();
         until(|| {
@@ -257,10 +237,7 @@ esac
             connection.poll().unwrap();
             !connection.refresh_failed()
         });
-        assert_eq!(
-            connection.snapshot().unwrap().local().unwrap().hostname,
-            "已更新"
-        );
+        assert_eq!(connection.snapshot().unwrap().local().unwrap().hostname, "已更新");
 
         let pid = fs::read_to_string(profile.with_extension("toml.pid")).unwrap();
         connection.disconnect();
@@ -294,7 +271,13 @@ esac
             connection.punch_failures().next().is_some()
         });
         let (id, peer, failure) = connection.punch_failures().next().unwrap();
-        assert_eq!((id, peer.hostname.as_str(), failure.unrecognized), (20, "peer", 1));
+        assert_eq!((id, peer.hostname.as_str(), failure.unrecognized()), (20, "peer", 1));
+        assert_eq!(failure.count(), 3);
+        assert!(failure.errors.iter().any(|(error, &count)| {
+            error.method == "select_punch_listener"
+                && error.reason == "Timeout(Elapsed(()))"
+                && count == 2
+        }));
         assert!(connection.retry_punch(99).is_err());
 
         fs::remove_file(path("relay")).unwrap();

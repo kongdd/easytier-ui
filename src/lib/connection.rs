@@ -14,16 +14,16 @@ use std::{
 mod monitor;
 #[path = "punch.rs"]
 mod punch;
-pub use punch::PunchFailure;
+pub use punch::{PunchError, PunchFailure};
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
 #[cfg(target_os = "macos")]
-#[path = "macos_authorization.rs"]
-mod macos;
-#[cfg(target_os = "macos")]
 #[path = "macos_install.rs"]
 mod install;
+#[cfg(target_os = "macos")]
+#[path = "macos_authorization.rs"]
+mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::run_helper as run_macos_helper;
 
@@ -177,7 +177,7 @@ impl Connection {
         }
     }
 
-    pub fn punch_failures(&self) -> impl Iterator<Item = (u32, &Peer, PunchFailure)> {
+    pub fn punch_failures(&self) -> impl Iterator<Item = (u32, &Peer, &PunchFailure)> {
         self.active.iter().flat_map(|active| active.sample.punch_failures())
     }
 

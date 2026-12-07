@@ -1,4 +1,6 @@
+mod invitations;
 mod peers;
+mod settings;
 mod theme;
 mod unlock;
 
@@ -10,6 +12,7 @@ use easytier_ui::{
     connection::{Connection, Status},
     login::Login,
     profile::{Draft, ProfileInfo, default_profile, system_hostname},
+    remote,
 };
 use eframe::egui::{self, RichText};
 use std::{env, io, path::PathBuf, time::Duration};
@@ -20,6 +23,7 @@ struct App {
     selected: Option<(PathBuf, ProfileInfo)>,
     system_hostname: String,
     error: Option<String>,
+    invitations: invitations::Panel,
 }
 
 impl App {
@@ -44,6 +48,7 @@ impl App {
     }
 
     fn connect(&mut self) -> io::Result<()> {
+        self.invitations = invitations::Panel::default();
         if self.selected.is_none() {
             let Some(path) = profile_dialog().set_file_name("network.toml").save_file() else {
                 return Ok(());
@@ -58,7 +63,7 @@ impl App {
         Ok(())
     }
 
-    fn header(&mut self, ui: &mut egui::Ui) {
+    fn header(&mut self, ui: &mut egui::Ui, settings: &mut settings::Panel) {
         let status = self.connection.status();
         let (label, accent) = match (status, self.connection.snapshot()) {
             (Status::Stopped, _) => ("未连接", theme::PALE),
@@ -81,6 +86,7 @@ impl App {
                     ui.label(RichText::new("虚拟组网").color(theme::PALE));
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    settings.button(ui);
                     let action = match status {
                         Status::Checking | Status::Authorizing | Status::Retrying => Some("取消"),
                         Status::Running => Some("断开"),
@@ -97,7 +103,7 @@ impl App {
         });
     }
 
-    fn connection_page(&mut self, ui: &mut egui::Ui) {
+    fn connection_page(&mut self, ui: &mut egui::Ui, settings: &mut settings::Panel) {
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.vertical_centered(|ui| {
                 let width = ui.available_width().min(920.0);
@@ -110,6 +116,7 @@ impl App {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
+                                    settings.button(ui);
                                     theme::offline_badge(ui);
                                 },
                             );
@@ -217,24 +224,50 @@ impl App {
             _ if view.is_none() => Some("正在读取节点…"),
             _ => None,
         };
-        peers::table(ui, view, hint);
+        let remote_enabled =
+            remote::ready(&self.connection, self.selected.as_ref().map(|(_, profile)| profile));
+        let logs = self.connection.punch_failures().map(|(id, _, err)| (id, err)).collect();
+        if let Some(action) = peers::table(ui, view, hint, remote_enabled, &logs) {
+            self.remote_action(ui.ctx(), action);
+        }
         if let Some(peer) = retry {
             self.error = self.connection.retry_punch(peer).err().map(|err| err.to_string());
         }
+        self.invitations.feedback(ui);
         if let Some(error) = &self.error {
             theme::notice(ui, error);
         }
     }
 
-    fn show(&mut self, context: &egui::Context) {
+    fn remote_action(&mut self, context: &egui::Context, action: peers::RemoteAction) {
+        self.error = None;
+        match action {
+            peers::RemoteAction::Connect(targets) => {
+                self.error = targets.connect().err().map(|err| err.to_string());
+            }
+            peers::RemoteAction::Invite(targets) => self.invitations.send(context, targets),
+            peers::RemoteAction::CopyInvite(targets) => self.invitations.copy(context, targets),
+        }
+    }
+
+    fn show_invites(&mut self, context: &egui::Context) {
+        let profile = self.selected.as_ref().map(|(_, profile)| profile);
+        let view = self.connection.snapshot().filter(|_| remote::ready(&self.connection, profile));
+        if let Err(err) = self.invitations.show(context, view) {
+            self.error = Some(err.to_string());
+            context.request_repaint();
+        }
+    }
+
+    fn show(&mut self, context: &egui::Context, settings: &mut settings::Panel) {
         if let Err(error) = self.connection.poll() {
             self.error = Some(error.to_string());
         }
         egui::CentralPanel::default().frame(theme::page()).show(context, |ui| {
             if self.connection.status() == Status::Stopped {
-                self.connection_page(ui);
+                self.connection_page(ui, settings);
             } else {
-                self.header(ui);
+                self.header(ui, settings);
                 ui.add_space(18.0);
                 self.dashboard(ui);
             }
@@ -258,21 +291,43 @@ fn connection_poll_delay(status: Status) -> Option<Duration> {
 
 struct Desktop {
     app: App,
-    login: Option<unlock::Form>,
+    login: io::Result<Login>,
+    unlock: Option<unlock::Form>,
+    settings: settings::Panel,
     profile: Option<PathBuf>,
 }
 
 impl Desktop {
+    fn new(app: App, login: io::Result<Login>, profile: Option<PathBuf>) -> Self {
+        let mut desktop = Self {
+            app,
+            login,
+            unlock: Some(unlock::Form::default()),
+            settings: settings::Panel::default(),
+            profile,
+        };
+        if desktop.login.as_ref().is_ok_and(|login| !login.password_required()) {
+            desktop.enter();
+        }
+        desktop
+    }
+
+    fn enter(&mut self) {
+        self.unlock = None;
+        self.app.error =
+            self.app.load_profile(self.profile.take()).err().map(|err| err.to_string());
+    }
+
     fn show(&mut self, context: &egui::Context) {
-        if let Some(login) = &mut self.login {
-            if login.show(context) {
-                self.login = None;
-                self.app.error =
-                    self.app.load_profile(self.profile.take()).err().map(|err| err.to_string());
+        if let Some(unlock) = &mut self.unlock {
+            if unlock.show(context, &mut self.login) {
+                self.enter();
                 context.request_repaint();
             }
-        } else {
-            self.app.show(context);
+        } else if let Ok(login) = &mut self.login {
+            self.app.show(context, &mut self.settings);
+            self.settings.show(context, login);
+            self.app.show_invites(context);
         }
     }
 }
@@ -298,17 +353,21 @@ fn profile_argument() -> io::Result<Option<PathBuf>> {
     }
 }
 
+fn viewport() -> io::Result<egui::ViewportBuilder> {
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../assets/icon.png"))
+        .map_err(io::Error::other)?;
+    Ok(egui::ViewportBuilder::default()
+        .with_inner_size([1030.0, 560.0])
+        .with_min_inner_size([560.0, 430.0])
+        .with_icon(icon))
+}
+
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let profile = profile_argument()?;
     let mut core = env::current_exe()?;
     core.set_file_name(format!("easytier-core{}", env::consts::EXE_SUFFIX));
     let system_hostname = system_hostname();
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1030.0, 560.0])
-            .with_min_inner_size([560.0, 430.0]),
-        ..Default::default()
-    };
+    let options = eframe::NativeOptions { viewport: viewport()?, ..Default::default() };
     eframe::run_native(
         "EasyTier UI",
         options,
@@ -321,9 +380,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 selected: None,
                 system_hostname,
                 error: None,
+                invitations: invitations::Panel::default(),
             };
-            let login = Some(unlock::Form::new(Login::local()));
-            Ok(Box::new(Desktop { app, login, profile }))
+            Ok(Box::new(Desktop::new(app, Login::local(), profile)))
         }),
     )
     .map_err(|err| io::Error::other(err.to_string()))?;

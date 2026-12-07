@@ -1,0 +1,140 @@
+use super::theme;
+use easytier_ui::{
+    Snapshot,
+    remote::{
+        Targets,
+        invite::{self, Inbox, Invitation},
+    },
+};
+use eframe::egui;
+use std::{io, sync::mpsc, thread};
+
+#[derive(Default)]
+pub(super) struct Panel {
+    inbox: Option<Inbox>,
+    prompt: Option<Invitation>,
+    delivery: Option<mpsc::Receiver<io::Result<()>>>,
+    message: Option<String>,
+    receive_error: Option<String>,
+}
+
+impl Panel {
+    pub(super) fn send(&mut self, context: &egui::Context, target: Targets) {
+        if self.delivery.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let context = context.clone();
+        match thread::Builder::new().name("easytier-invite".into()).spawn(move || {
+            let _ = tx.send(invite::send(target));
+            context.request_repaint();
+        }) {
+            Ok(_) => {
+                self.delivery = Some(rx);
+                self.message = Some("正在发送远程邀请…".into());
+            }
+            Err(err) => self.message = Some(format!("无法发送邀请：{err}")),
+        }
+    }
+
+    pub(super) fn copy(&mut self, context: &egui::Context, target: Targets) {
+        context.copy_text(target.invitation());
+        self.message = Some("邀请文字已复制，请手动发给对方。".into());
+    }
+
+    pub(super) fn feedback(&mut self, ui: &mut egui::Ui) {
+        self.poll_delivery();
+        if let Some(message) = &self.message {
+            theme::hint(ui, message);
+        }
+        if let Some(error) = &self.receive_error {
+            theme::notice(ui, error);
+        }
+    }
+
+    pub(super) fn show(
+        &mut self,
+        context: &egui::Context,
+        view: Option<&Snapshot>,
+    ) -> io::Result<()> {
+        let Some((view, ip)) = view.and_then(|view| Some((view, invite::local_ip(view)?))) else {
+            *self = Self::default();
+            return Ok(());
+        };
+        self.ensure_inbox(ip);
+        self.poll_invite(context, view);
+        let Some((peer, targets)) = self.prompt.and_then(|entry| entry.peer(view)) else {
+            return Ok(());
+        };
+        let modal = egui::Modal::new(egui::Id::new("remote-invite"))
+            .show(context, |ui| prompt(ui, &peer.hostname, &peer.ip));
+        if modal.inner.is_some() || modal.should_close() {
+            self.prompt = None;
+        }
+        if modal.inner == Some(true) {
+            targets.request_approval()?;
+        }
+        Ok(())
+    }
+
+    fn ensure_inbox(&mut self, ip: std::net::Ipv4Addr) {
+        if self.inbox.as_ref().map(Inbox::local_ip) == Some(ip) {
+            return;
+        }
+        self.prompt = None;
+        self.inbox = match Inbox::bind(ip) {
+            Ok(inbox) => {
+                self.receive_error = None;
+                Some(inbox)
+            }
+            Err(err) => {
+                self.receive_error =
+                    Some(format!("无法接收远程邀请（TCP {}）：{err}", invite::PORT));
+                None
+            }
+        };
+    }
+
+    fn poll_delivery(&mut self) {
+        let Some(delivery) = &self.delivery else { return };
+        self.message = Some(match delivery.try_recv() {
+            Ok(Ok(())) => "邀请已送达，等待对方接受。".into(),
+            Ok(Err(err)) => {
+                format!("邀请未能送达：{err}。请确认对方已打开新版 EasyTier UI 并连接同一组网。")
+            }
+            Err(mpsc::TryRecvError::Disconnected) => "邀请发送任务已结束。".into(),
+            Err(mpsc::TryRecvError::Empty) => return,
+        });
+        self.delivery = None;
+    }
+
+    fn poll_invite(&mut self, context: &egui::Context, view: &Snapshot) {
+        self.prompt = self.prompt.filter(|entry| entry.peer(view).is_some());
+        if let Some(invitation) =
+            self.inbox.as_mut().and_then(|inbox| inbox.poll(view, self.prompt.is_some()))
+        {
+            self.prompt = Some(invitation);
+            context.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Informational,
+            ));
+        }
+    }
+}
+
+pub(super) fn prompt(ui: &mut egui::Ui, hostname: &str, ip: &str) -> Option<bool> {
+    ui.heading("远程协助邀请");
+    let hostname: String = hostname.chars().filter(|c| !c.is_control()).take(64).collect();
+    ui.label(format!("{hostname}（{ip}）邀请你控制对方的电脑。"));
+    theme::hint(ui, "接受后打开 RustDesk，仍需对方在本机确认。");
+    ui.add_space(12.0);
+    ui.horizontal(|ui| {
+        if ui.button("拒绝").clicked() {
+            Some(false)
+        } else if ui.add(theme::primary("接受并打开 RustDesk")).clicked() {
+            Some(true)
+        } else {
+            None
+        }
+    })
+    .inner
+}

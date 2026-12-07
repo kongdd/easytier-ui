@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+
+# 检查暂存内容，避免未暂存的修改影响提交。
+dir=$(mktemp -d "${TMPDIR:-/tmp}/explorer-fmt.XXXXXX")
+trap 'rm -rf "$dir"' EXIT HUP INT TERM
+git checkout-index --all --prefix="$dir/"
+cargo fmt --manifest-path "$dir/Cargo.toml" --all --check

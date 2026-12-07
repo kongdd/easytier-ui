@@ -40,22 +40,14 @@ fn routes_and_display() {
         {"ipv4":"10.0.0.2","hostname":"node","cost":"p2p","tunnel_proto":"udp","lat_ms":"5","tx_bytes":"10","rx_bytes":"20","loss_rate":"0%","nat_type":"Open"}
     ]}"#).unwrap();
     assert!(snapshot.joined());
-    assert!(
-        snapshot
-            .to_string()
-            .contains("node 10.0.0.2 p2p udp 5 10 20 0% Open")
-    );
+    assert!(snapshot.to_string().contains("node 10.0.0.2 p2p udp 5 10 20 0% Open"));
 }
 
 #[test]
 fn rounds_latency_without_treating_missing_values_as_zero() {
-    for (latency, expected) in [
-        ("0.49", Some(0)),
-        ("1.50", Some(2)),
-        ("17.3", Some(17)),
-        ("-", None),
-        ("NaN", None),
-    ] {
+    for (latency, expected) in
+        [("0.49", Some(0)), ("1.50", Some(2)), ("17.3", Some(17)), ("-", None), ("NaN", None)]
+    {
         let row = format!(r#"[{{"ipv4":"10.0.0.1","cost":"Local","lat_ms":"{latency}"}}]"#);
         assert_eq!(parse(&row).unwrap().peers[0].rounded_latency_ms(), expected);
     }
@@ -64,11 +56,7 @@ fn rounds_latency_without_treating_missing_values_as_zero() {
 #[test]
 fn relay_server_alone_is_not_a_teacher_route() {
     let teacher = Ipv4Addr::new(10, 144, 77, 1);
-    for (remote, expected) in [
-        ("", false),
-        ("10.144.77.2", false),
-        ("10.144.77.1/24", true),
-    ] {
+    for (remote, expected) in [("", false), ("10.144.77.2", false), ("10.144.77.1/24", true)] {
         let table = format!(
             r#"[{{"ipv4":"10.0.0.1","cost":"Local"}},{{"ipv4":"{remote}","cost":"relay(2)"}}]"#
         );
@@ -88,10 +76,7 @@ fn duplicate_lease_suppresses_teacher_probe_until_conflict_clears() {
         Link::AddressConflict
     );
     let clean = parse(&format!("[{local},{route}]"));
-    assert_eq!(
-        Link::observe(clean.as_ref(), teacher, || true),
-        Link::Connected
-    );
+    assert_eq!(Link::observe(clean.as_ref(), teacher, || true), Link::Connected);
 }
 
 #[test]
@@ -105,27 +90,14 @@ fn teacher_probe_needs_one_route_and_recovers_on_a_later_sample() {
         Link::NoTeacher
     );
     let rows = parse(&format!("[{local},{peer}]"));
-    for (reply, expected) in [
-        (false, Link::NoReply),
-        (true, Link::Connected),
-        (false, Link::NoReply),
-    ] {
+    for (reply, expected) in
+        [(false, Link::NoReply), (true, Link::Connected), (false, Link::NoReply)]
+    {
         assert_eq!(Link::observe(rows.as_ref(), teacher, || reply), expected);
     }
-    for fault in [
-        Link::NoSnapshot,
-        Link::Alone,
-        Link::NoTeacher,
-        Link::NoReply,
-    ] {
-        assert_ne!(
-            fault.message(Duration::from_secs(14)),
-            fault.message(Duration::from_secs(15))
-        );
-        assert_ne!(
-            fault.message(Duration::ZERO),
-            Link::Connected.message(Duration::ZERO)
-        );
+    for fault in [Link::NoSnapshot, Link::Alone, Link::NoTeacher, Link::NoReply] {
+        assert_ne!(fault.message(Duration::from_secs(14)), fault.message(Duration::from_secs(15)));
+        assert_ne!(fault.message(Duration::ZERO), Link::Connected.message(Duration::ZERO));
     }
 }
 

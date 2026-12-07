@@ -16,9 +16,7 @@ pub fn default_profile(dir: &Path) -> io::Result<Option<PathBuf>> {
     let mut selected = None;
     for entry in entries {
         let path = entry?.path();
-        let is_toml = path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"));
+        let is_toml = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("toml"));
         if is_toml && path.is_file() {
             if selected.is_some() {
                 return Ok(None);
@@ -70,10 +68,7 @@ impl Draft {
     /// Create a new DHCP profile without replacing an existing file.
     pub fn save(&self, path: &Path) -> io::Result<()> {
         if !self.complete() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "必填项不能为空",
-            ));
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "必填项不能为空"));
         }
         let hostname = checked_hostname(&self.hostname)?;
         let config = toml::to_string(&Config {
@@ -83,15 +78,10 @@ impl Draft {
                 network_name: self.network.trim(),
                 network_secret: &self.password,
             },
-            peer: [Peer {
-                uri: self.peer.trim(),
-            }],
+            peer: [Peer { uri: self.peer.trim() }],
         })
         .map_err(|_| io::Error::other("无法生成 TOML"))?;
-        let dir = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let mut file = tempfile::NamedTempFile::new_in(dir)?;
         file.write_all(config.as_bytes())?;
         file.persist_noclobber(path).map_err(|e| e.error)?;
@@ -150,10 +140,7 @@ pub struct ProfileInfo {
 impl ProfileInfo {
     pub fn read(path: &Path) -> io::Result<Self> {
         if !path.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "请选择 TOML 文件",
-            ));
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "请选择 TOML 文件"));
         }
         toml::from_str(&fs::read_to_string(path)?)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "无法读取 EasyTier TOML"))
@@ -182,10 +169,7 @@ impl ProfileInfo {
 pub(crate) fn checked_hostname(hostname: &str) -> io::Result<&str> {
     let hostname = hostname.trim();
     if hostname.chars().any(char::is_control) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "主机名不能包含控制字符",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "主机名不能包含控制字符"));
     }
     Ok(hostname)
 }
@@ -201,6 +185,5 @@ pub fn system_hostname() -> String {
         .and_then(|out| String::from_utf8(out.stdout).ok());
     #[cfg(not(any(unix, windows)))]
     let name: Option<String> = None;
-    name.and_then(|name| checked_hostname(&name).ok().map(str::to_owned))
-        .unwrap_or_default()
+    name.and_then(|name| checked_hostname(&name).ok().map(str::to_owned)).unwrap_or_default()
 }

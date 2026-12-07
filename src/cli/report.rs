@@ -1,6 +1,6 @@
 use easytier_ui::{
     Snapshot,
-    connection::{Connection, Status},
+    connection::{Connection, PunchFailure, Status},
     inspect::{self, AuthorizedPeer},
 };
 use std::{
@@ -39,8 +39,10 @@ pub fn status(connection: &Connection, p2p: bool) -> String {
             connection.punch_failures().map(|(id, _, failure)| (id, failure)).collect();
         output.push_str("HOSTNAME\tIP\tROUTE\tPROTOCOL\tNAT\tUDP_RPC_ERRORS\tUNKNOWN_METHOD\n");
         for p in &view.peers {
-            let failure = p.id.and_then(|id| failures.get(&id));
-            let count = |field: fn(_) -> _| failure.map_or("-".into(), field);
+            let failure = p.id.and_then(|id| failures.get(&id)).copied();
+            let count = |field: fn(&PunchFailure) -> u64| {
+                failure.map_or("-".into(), |err| field(err).to_string())
+            };
             writeln!(
                 output,
                 "{}\t{}\t{}\t{}\t{}\t{}\t{}",
@@ -49,8 +51,8 @@ pub fn status(connection: &Connection, p2p: bool) -> String {
                 cell(&p.cost),
                 cell(&p.protocol),
                 cell(&p.nat),
-                count(|f| f.count.to_string()),
-                count(|f| f.unrecognized.to_string())
+                count(PunchFailure::count),
+                count(PunchFailure::unrecognized)
             )
             .unwrap();
         }

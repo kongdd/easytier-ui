@@ -4,19 +4,16 @@ use eframe::egui::{self, RichText};
 use std::io;
 use zeroize::{Zeroize, Zeroizing};
 
+#[derive(Default)]
 pub(super) struct Form {
-    login: io::Result<Login>,
     password: Zeroizing<String>,
     confirmation: Zeroizing<String>,
     error: Option<String>,
 }
 
 impl Form {
-    pub(super) fn new(login: io::Result<Login>) -> Self {
-        Self { login, password: Default::default(), confirmation: Default::default(), error: None }
-    }
-
-    pub(super) fn show(&mut self, context: &egui::Context) -> bool {
+    pub(super) fn show(&mut self, context: &egui::Context, login: &mut io::Result<Login>) -> bool {
+        let login = login.as_mut();
         egui::CentralPanel::default()
             .frame(theme::page())
             .show(context, |ui| {
@@ -26,7 +23,7 @@ impl Form {
                     ui.allocate_ui_with_layout(
                         egui::vec2(width, 0.0),
                         egui::Layout::top_down(egui::Align::Min),
-                        |ui| theme::card().show(ui, |ui| self.fields(ui)).inner,
+                        |ui| theme::card().show(ui, |ui| self.fields(ui, login)).inner,
                     )
                     .inner
                 })
@@ -35,8 +32,8 @@ impl Form {
             .inner
     }
 
-    fn fields(&mut self, ui: &mut egui::Ui) -> bool {
-        let login = match &mut self.login {
+    fn fields(&mut self, ui: &mut egui::Ui, login: Result<&mut Login, &mut io::Error>) -> bool {
+        let login = match login {
             Ok(login) => login,
             Err(err) => {
                 theme::notice(ui, &format!("无法读取本机登录记录：{err}"));

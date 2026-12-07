@@ -32,13 +32,15 @@ impl Sample {
         changed
     }
 
-    pub(super) fn punch_failures(&self) -> impl Iterator<Item = (u32, &Peer, punch::PunchFailure)> {
+    pub(super) fn punch_failures(
+        &self,
+    ) -> impl Iterator<Item = (u32, &Peer, &punch::PunchFailure)> {
         self.snapshot.iter().flat_map(|view| &view.peers).filter_map(|peer| {
             if self.failed || !peer.is_relay() {
                 return None;
             }
             let id = peer.id?;
-            Some((id, peer, *self.punches.get(&id)?))
+            Some((id, peer, self.punches.get(&id)?))
         })
     }
 }

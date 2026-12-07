@@ -18,10 +18,6 @@ fn reserves_known_ips_and_includes_online_peers() {
 
 #[test]
 fn rejects_invalid_address() {
-    let peers = [Peer {
-        ipv4: "invalid".into(),
-        hostname: "bad".into(),
-        ..Default::default()
-    }];
+    let peers = [Peer { ipv4: "invalid".into(), hostname: "bad".into(), ..Default::default() }];
     assert!(occupied(&peers, &[], &MANAGED).is_err());
 }

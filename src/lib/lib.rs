@@ -3,6 +3,7 @@ pub mod inspect;
 #[cfg(feature = "gui")]
 pub mod login;
 pub mod profile;
+pub mod remote;
 
 use std::fmt;
 use std::io::Read;
@@ -51,17 +52,13 @@ impl Snapshot {
     }
 
     fn lease_conflict(&self) -> bool {
-        self.local().and_then(Peer::ipv4).is_some_and(|ip| {
-            self.peers
-                .iter()
-                .any(|p| !p.is_local() && p.ipv4() == Some(ip))
-        })
+        self.local()
+            .and_then(Peer::ipv4)
+            .is_some_and(|ip| self.peers.iter().any(|p| !p.is_local() && p.ipv4() == Some(ip)))
     }
 
     pub fn joined(&self) -> bool {
-        self.peers
-            .iter()
-            .any(|peer| !peer.is_local() && usable_cost(&peer.cost))
+        self.peers.iter().any(|peer| !peer.is_local() && usable_cost(&peer.cost))
     }
 }
 
@@ -149,10 +146,7 @@ fn is_relay(cost: &str) -> bool {
 
 impl fmt::Display for Snapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(
-            f,
-            "HOSTNAME IP COST PROTOCOL LATENCY UPLOAD DOWNLOAD LOSS NAT"
-        )?;
+        writeln!(f, "HOSTNAME IP COST PROTOCOL LATENCY UPLOAD DOWNLOAD LOSS NAT")?;
         for peer in &self.peers {
             writeln!(
                 f,
@@ -265,10 +259,7 @@ fn query_json(mut cli: Command, rpc: SocketAddr, args: &[&str]) -> Option<Vec<u8
     if !status?.success() {
         return None;
     }
-    let output = rx
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .ok()?
-        .ok()?;
+    let output = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok()?.ok()?;
     if output.len() as u64 > MAX_OUTPUT {
         return None;
     }
