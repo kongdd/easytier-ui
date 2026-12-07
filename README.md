@@ -15,13 +15,32 @@ cargo build --locked -p easytier-ui --features gui --bin easytier-ui --target-di
 - **新建**：本机名称默认取系统主机名，可修改并保存到 TOML。填写网络名称、密码和一个连接节点，虚拟 IPv4 自动分配。密码写入本地 TOML，请勿分享。
 - **导入**：启动时预选 `~/.config/easytier/` 下唯一的 TOML，不自动连接。可调整本机名称后连接，不复制或重写原文件。路由、ACL 等高级配置由 core 解释；管理 RPC 绑定本机回环，按独立实例名查询，不展开环境变量。不直接导入官方 GUI 的内部存储。
 - **组网**：自动刷新本机与远端节点的虚拟 IPv4、路由、协议、延迟、流量、丢包、NAT 和版本。发现可用远端路由后显示「已加入组网」，不代表已验证对端业务可达。
-- **远程协助**：有可用虚拟 IPv4 的对端，点路由左侧「远程」可请求控制对方，或点击「发邀请：请对方控制本机」。对方的 EasyTier UI 会弹出邀请，接受后打开 RustDesk，本机仍需在 RustDesk 确认。双方需打开新版 EasyTier UI、连接同一组网并允许虚拟网卡上的 TCP 40891；旧版可用「复制邀请文字」。双方安装 RustDesk 1.5.3 或更新版本。应用通过 `--connect <IP>` 调用 RustDesk CLI，非默认安装可用 `RUSTDESK_BIN` 指定可执行文件的绝对路径。被控端可在 EasyTier UI 的「设置 → 配置直连」启用或关闭「直接 IP 访问」（需官方安装版和系统管理员授权，不修改防火墙）。在 RustDesk 中选择「允许密码或点击访问」：控制方可在 RustDesk 输入密码，也可等被控方点击接受。保留默认 TCP 21118 端口并仅对可信组网放行。直连依赖 EasyTier 的加密与访问控制，请勿暴露端口到公网；邀请不包含密码，不会自动接受远控。
+- **远程协助**：有可用虚拟 IPv4 的对端，点路由左侧「远程」可请求控制对方，或点击「发邀请：请对方控制本机」。对方的 EasyTier UI 会弹出邀请，接受后打开 RustDesk，本机仍需在 RustDesk 确认。双方需打开新版 EasyTier UI、连接同一组网并允许虚拟网卡上的 TCP 40891；旧版可用「复制邀请文字」。双方安装 RustDesk 1.5.3 或更新版本。应用通过 `--connect <IP>` 调用 RustDesk CLI，非默认安装可用 `RUSTDESK_BIN` 指定可执行文件的绝对路径。被控端可在 EasyTier UI 的「设置」直接查看「局域网直连」状态，点击「配置直连」切换（需官方安装版；无法自动读取时可授权读取，更改需要管理员授权，不修改防火墙）。在 RustDesk 中选择「允许密码或点击访问」：控制方可在 RustDesk 输入密码，也可等被控方点击接受。保留默认 TCP 21118 端口并仅对可信组网放行。直连依赖 EasyTier 的加密与访问控制，请勿暴露端口到公网；邀请不包含密码，不会自动接受远控。
+  Windows 使用系统 UAC，不依赖 PowerShell；被系统策略阻止或使用非默认安装时，请在 RustDesk 的「设置 → 安全」中手动设置。
 - **打洞诊断**：中继节点有本次连接的 UDP 打洞 RPC 错误时，表格的 `Log` 列显示次数，点击查看 RPC 方法及核心提供的错误原因。仅有中继路由不表示打洞失败。「重连并重试」会短暂断开本窗口的组网，由 core 重新尝试直连。
 - **断开**：仅停止本窗口启动的 core；正常退出窗口也会停止它。
+
+### 安装包（Windows x64 / macOS Apple Silicon）
+
+安装包内置 [RustDesk 官方 1.5.4](https://github.com/rustdesk/rustdesk/releases/tag/1.5.4)，无需联网。检测到已有安装就跳过，否则先安装 RustDesk；失败或取消时停止，不覆盖已有配置。权限仍由系统和 RustDesk 管理。
+
+- **Windows x64**：把 `easytier-ui.exe` 和官方 EasyTier x64 的 core、cli 及运行组件放进同一个 `payload` 目录。用 Inno Setup 6.5 或更新版本从仓库根目录打包：
+
+  ```cmd
+  ISCC.exe "/DPayload=C:\build\payload" "/DRustDeskMsi=C:\Downloads\rustdesk-1.5.4-x86_64.msi" scripts\package-easytier-ui-windows.iss
+  ```
+
+- **macOS Apple Silicon**：先生成已签名的 `.app`，再用官方 arm64 DMG 生成 `.pkg`。`.pkg` 对应的 `INSTALLER_SIGN_IDENTITY` 须是 Installer 证书；未提供时只生成未签名的本地安装包。
+
+  ```sh
+  scripts/package-easytier-ui-macos-installer.sh 'EasyTier UI.app' rustdesk-1.5.4-aarch64.dmg EasyTier-UI-Setup-arm64.pkg
+  ```
 
 ### macOS 打包与卸载
 
 macOS TUN 使用只读管理 RPC。先对 EasyTier `v2.7.1` 源码应用 [`easytier-v2.7.1-macos.patch`](easytier-v2.7.1-macos.patch)，再运行 `cargo build --locked --release -p easytier --bin easytier-core`。使用 [package-easytier-ui-macos.sh](scripts/package-easytier-ui-macos.sh) 打包三个二进制。脚本从 [`assets/icon.svg`](assets/icon.svg) 生成 `.app` 图标，以 `SIGN_IDENTITY` 指定长期签名证书。未提供公证安装包。
+
+仅供本机使用时，打包可设置 `LOCAL_PROFILE=/path/to/network.toml`。应用解锁后直接进入组网页并自动连接；断开后留在组网页，可手动重连。`--profile` 仍可覆盖。内置文件可能包含密钥和固定 IP，请勿分发该副本。
 
 助手由 `launchd` 按需启动，仅安装账户能请求连接。助手只运行安装时复制到系统目录的核心，不接收文件路径；断开或退出时会停止核心。更新或移除助手前先退出 GUI，再执行：
 

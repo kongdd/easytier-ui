@@ -1,4 +1,4 @@
-use super::{AUTHORIZATION, verify};
+use super::{AUTHORIZATION, read_state};
 use std::process::Command;
 
 #[test]
@@ -14,16 +14,16 @@ fn authorization_passes_shell_arguments_as_data() {
 }
 
 #[test]
-fn requires_reading_back_the_exact_value() {
-    assert!(verify("Y\n", "Y").is_ok());
-    assert!(verify("N\r\n", "N").is_ok());
-    for output in ["", "Y", "N extra", "Settings are disabled!"] {
-        assert!(verify(output, "N").is_err());
+fn requires_an_explicit_state_from_the_authorized_command() {
+    assert!(read_state("Y\n").unwrap());
+    assert!(!read_state("N\r\n").unwrap());
+    for output in ["", "N extra", "Settings are disabled!"] {
+        assert!(read_state(output).is_err());
     }
 }
 
 #[test]
 fn distinguishes_missing_service_from_untrusted_installation() {
-    assert!(verify("not-running", "Y").unwrap_err().to_string().contains("启动服务"));
-    assert!(verify("untrusted", "Y").unwrap_err().to_string().contains("签名"));
+    assert!(read_state("not-running").unwrap_err().to_string().contains("启动服务"));
+    assert!(read_state("untrusted").unwrap_err().to_string().contains("签名"));
 }

@@ -3,21 +3,35 @@ use easytier_ui::{Peer, Snapshot, connection::PunchFailure, remote::Targets};
 use eframe::egui::{self, Color32, RichText};
 use std::collections::BTreeMap;
 
-const ROUTE_COLUMN: usize = 2;
-const LOG_COLUMN: usize = 4;
-const COLUMNS: [(&str, f32); 11] = [
-    ("虚拟 IPv4", 113.0),
-    ("主机名", 124.0),
-    ("路由", 58.0),
-    ("协议", 52.0),
-    ("Log", 114.0),
-    ("延迟", 55.0),
-    ("累计发送", 72.0),
-    ("累计接收", 72.0),
-    ("丢包", 48.0),
-    ("NAT 类型", 104.0),
-    ("版本", 162.0),
+const REMOTE_COLUMN: usize = 2;
+const LOG_COLUMN: usize = 5;
+const MIN_SPACING: f32 = 4.0;
+// Label, minimum width, and maximum extra width for longer values.
+const COLUMNS: [(&str, f32, f32); 12] = [
+    ("虚拟 IPv4", 124.0, 0.0),
+    ("主机名", 112.0, 32.0),
+    ("远程", 44.0, 0.0),
+    ("路由", 48.0, 0.0),
+    ("协议", 34.0, 0.0),
+    ("Log", 40.0, 0.0),
+    ("延迟", 48.0, 0.0),
+    ("累计发送", 68.0, 0.0),
+    ("累计接收", 68.0, 0.0),
+    ("丢包", 38.0, 0.0),
+    ("NAT 类型", 88.0, 16.0),
+    ("版本", 110.0, 64.0),
 ];
+
+fn column_layout(available: f32) -> ([f32; COLUMNS.len()], f32) {
+    let gaps = (COLUMNS.len() - 1) as f32;
+    let minimum = COLUMNS.iter().map(|&(_, width, _)| width).sum::<f32>() + MIN_SPACING * gaps;
+    let extra = (available - minimum).max(0.0);
+    let capacity = COLUMNS.iter().map(|&(_, _, growth)| growth).sum::<f32>();
+    // Give longer values some room, but distribute most extra space between all columns.
+    let growth = (extra / 3.0).min(capacity);
+    let widths = COLUMNS.map(|(_, width, limit)| width + limit * (growth / capacity));
+    (widths, MIN_SPACING + (extra - growth) / gaps)
+}
 
 pub fn summary(ui: &mut egui::Ui, network: &str, local: Option<&Peer>, hostname: &str) {
     theme::card().show(ui, |ui| {
@@ -79,13 +93,11 @@ pub fn table(
 ) -> Option<RemoteAction> {
     theme::card()
         .show(ui, |ui| {
-            let peers = view.map_or(&[][..], |view| view.peers.as_slice());
             ui.horizontal(|ui| {
                 ui.heading("组网节点");
-                if view.is_some() {
-                    ui.label(
-                        RichText::new(format!("{} 个可见节点", peers.len())).color(theme::MUTED),
-                    );
+                if let Some(view) = view {
+                    let count = view.visible_peers().count();
+                    ui.label(RichText::new(format!("{count} 个可见节点")).color(theme::MUTED));
                 }
                 if let Some(hint) = hint {
                     ui.add(egui::Label::new(RichText::new(hint).small()).truncate());
@@ -106,28 +118,26 @@ fn grid(
     remote_enabled: bool,
     logs: &BTreeMap<u32, &PunchFailure>,
 ) -> Option<RemoteAction> {
+    let (widths, spacing) = column_layout(ui.available_width());
     egui::Grid::new("nodes")
-        .spacing([8.0, 6.0])
+        .spacing([spacing, 6.0])
+        // Every cell is sized explicitly, so the default minimum would only widen short columns.
+        .min_col_width(0.0)
         .with_row_color(|row, _| match row {
             0 => Some(theme::BORDER),
             _ if row % 2 == 1 => Some(theme::SURFACE),
             _ => None,
         })
         .show(ui, |ui| {
-            row(ui, COLUMNS.map(|(label, _)| label), true, None, None);
+            row(ui, &widths, COLUMNS.map(|(label, _, _)| label), true, None, None);
             let Some(view) = view.filter(|view| !view.peers.is_empty()) else {
-                return row(ui, ["—"; COLUMNS.len()], false, None, None);
+                return row(ui, &widths, ["—"; COLUMNS.len()], false, None, None);
             };
             let mut action = None;
-            for peer in view
-                .peers
-                .iter()
-                .filter(|p| p.is_local())
-                .chain(view.peers.iter().filter(|p| !p.is_local()))
-            {
+            for peer in view.visible_peers() {
                 let targets = remote_enabled.then(|| Targets::for_peer(view, peer)).flatten();
-                let log = peer.id.and_then(|id| logs.get(&id).map(|&err| (id, err)));
-                action = peer_row(ui, peer, targets, log).or(action);
+                let failure = peer.id.and_then(|id| logs.get(&id).copied());
+                action = peer_row(ui, &widths, peer, targets, failure).or(action);
             }
             action
         })
@@ -136,19 +146,22 @@ fn grid(
 
 fn peer_row(
     ui: &mut egui::Ui,
+    widths: &[f32; COLUMNS.len()],
     peer: &Peer,
     targets: Option<Targets>,
-    log: Option<(u32, &PunchFailure)>,
+    failure: Option<&PunchFailure>,
 ) -> Option<RemoteAction> {
     let latency = peer.rounded_latency_ms().map(|ms| format!("{ms} ms"));
     row(
         ui,
+        widths,
         [
             &peer.cidr,
             &peer.hostname,
+            "—",
             if peer.is_local() { "本机" } else { &peer.cost },
             &peer.protocol,
-            "—",
+            "",
             latency.as_deref().unwrap_or("—"),
             &peer.upload,
             &peer.download,
@@ -158,26 +171,27 @@ fn peer_row(
         ],
         false,
         targets,
-        log,
+        Some((peer, failure)),
     )
 }
 
 fn row(
     ui: &mut egui::Ui,
+    widths: &[f32; COLUMNS.len()],
     values: [&str; COLUMNS.len()],
     header: bool,
     targets: Option<Targets>,
-    log: Option<(u32, &PunchFailure)>,
+    log: Option<(&Peer, Option<&PunchFailure>)>,
 ) -> Option<RemoteAction> {
     let mut action = None;
-    for (index, (value, (_, width))) in values.into_iter().zip(COLUMNS).enumerate() {
-        if index == ROUTE_COLUMN {
-            action = remote_cell(ui, header, targets);
-        }
-        if index == LOG_COLUMN
-            && let Some((id, err)) = log
+    for (index, value) in values.into_iter().enumerate() {
+        let width = widths[index];
+        if index == REMOTE_COLUMN {
+            action = remote_cell(ui, value, width, header, targets);
+        } else if index == LOG_COLUMN
+            && let Some((peer, failure)) = log
         {
-            punch_log(ui, id, err);
+            log_cell(ui, width, peer, failure);
         } else {
             cell(ui, value, width, header);
         }
@@ -186,38 +200,73 @@ fn row(
     action
 }
 
-fn punch_log(ui: &mut egui::Ui, id: u32, failure: &PunchFailure) {
-    ui.push_id(("punch-log", id), |ui| {
-        ui.menu_button(format!("UDP 报错 {} 次", failure.count()), |ui| {
-            ui.set_max_width(480.0);
-            egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-                for (error, count) in &failure.errors {
-                    let method = match error.method.as_str() {
-                        "" => "未提供 RPC 方法",
-                        "<Nil>" => "未识别 RPC 服务或方法（<Nil>）",
-                        method => method,
-                    };
-                    ui.label(format!("{method} ×{count}"));
-                    if !error.reason.is_empty() {
-                        ui.label(&error.reason);
-                    }
-                }
-                ui.small("本次连接的 RPC 统计，不是完整的核心日志。");
-            });
-        });
+fn log_cell(ui: &mut egui::Ui, width: f32, peer: &Peer, failure: Option<&PunchFailure>) {
+    let size = [width, 30.0];
+    let failure = failure.filter(|failure| failure.count() > 0);
+    let (label, color) = match (failure, peer.is_relay()) {
+        (Some(_), _) => ("error", Color32::from_rgb(185, 28, 28)),
+        (None, true) => ("warn", Color32::from_rgb(146, 87, 0)),
+        (None, false) => {
+            let text = RichText::new("ok").color(Color32::from_rgb(21, 115, 63));
+            ui.add_sized(size, egui::Label::new(text));
+            return;
+        }
+    };
+
+    let text = RichText::new(label).color(color).underline();
+    let link = ui
+        .add_sized(size, egui::Label::new(text).selectable(false).sense(egui::Sense::click()))
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let mut popup = egui::Popup::from_toggle_button_response(&link);
+    if let Some(id) = peer.id {
+        popup = popup.id(ui.make_persistent_id(("punch-log", id)));
+    }
+    popup.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        if let Some(failure) = failure {
+            punch_details(ui, failure);
+        } else {
+            ui.label("尚未建立 P2P 直连，当前通过中继通信。");
+            ui.label(format!("当前路由：{}", peer.cost.trim()));
+            ui.small("暂无 UDP 打洞 RPC 错误记录，无法确定未直连原因。");
+        }
     });
 }
 
-fn remote_cell(ui: &mut egui::Ui, header: bool, targets: Option<Targets>) -> Option<RemoteAction> {
-    const WIDTH: f32 = 56.0;
+fn punch_details(ui: &mut egui::Ui, failure: &PunchFailure) {
+    ui.set_max_width(480.0);
+    ui.label(RichText::new(format!("UDP 报错 {} 次", failure.count())).strong());
+    egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+        for (error, count) in &failure.errors {
+            let method = match error.method.as_str() {
+                "" => "未提供 RPC 方法",
+                "<Nil>" => "未识别 RPC 服务或方法（<Nil>）",
+                method => method,
+            };
+            ui.label(format!("{method} ×{count}"));
+            if !error.reason.is_empty() {
+                ui.label(&error.reason);
+            }
+        }
+        ui.small("本次连接的 RPC 统计，不是完整的核心日志。");
+    });
+}
+
+fn remote_cell(
+    ui: &mut egui::Ui,
+    value: &str,
+    width: f32,
+    header: bool,
+    targets: Option<Targets>,
+) -> Option<RemoteAction> {
     let Some(targets) = targets else {
-        cell(ui, if header { "远程" } else { "—" }, WIDTH, header);
+        cell(ui, value, width, header);
         return None;
     };
 
     let layout = egui::Layout::left_to_right(egui::Align::Center);
     ui.scope_builder(egui::UiBuilder::new().id_salt(targets).layout(layout), |ui| {
-        ui.set_min_size(egui::vec2(WIDTH, 30.0));
+        ui.set_min_size(egui::vec2(width, 30.0));
+        ui.spacing_mut().button_padding.x = 6.0;
         ui.menu_button("远程", |ui| remote_menu(ui, targets)).inner.flatten()
     })
     .inner

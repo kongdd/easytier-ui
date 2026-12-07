@@ -1,14 +1,12 @@
 use eframe::egui::{self, Color32, Frame, RichText, Stroke};
 use std::path::Path;
 
-pub const PALE: Color32 = Color32::from_rgb(196, 212, 236);
-pub const MINT: Color32 = Color32::from_rgb(131, 236, 189);
-pub const AMBER: Color32 = Color32::from_rgb(255, 218, 145);
+pub const SUCCESS: Color32 = Color32::from_rgb(21, 115, 63);
+pub const WARNING: Color32 = Color32::from_rgb(146, 87, 0);
 pub const MUTED: Color32 = Color32::from_rgb(77, 96, 122);
 pub const SURFACE: Color32 = Color32::from_rgb(246, 248, 252);
 pub const BORDER: Color32 = Color32::from_rgb(218, 226, 239);
 const INK: Color32 = Color32::from_rgb(22, 38, 65);
-const NAVY: Color32 = Color32::from_rgb(20, 38, 66);
 const BLUE: Color32 = Color32::from_rgb(35, 83, 183);
 const INPUT_FILL: Color32 = Color32::from_rgb(237, 244, 254);
 const INPUT_BORDER: Color32 = Color32::from_rgb(118, 137, 163);
@@ -34,26 +32,12 @@ pub fn page() -> Frame {
     Frame::new().fill(SURFACE).inner_margin(20)
 }
 
-pub fn banner() -> Frame {
-    Frame::new().fill(NAVY).corner_radius(14).inner_margin(20)
-}
-
 pub fn card() -> Frame {
     Frame::new()
         .fill(Color32::WHITE)
         .corner_radius(12)
         .stroke(Stroke::new(1.0_f32, BORDER))
         .inner_margin(18)
-}
-
-pub fn badge(ui: &mut egui::Ui, label: &str, color: Color32) {
-    Frame::new()
-        .fill(Color32::from_rgb(44, 63, 91))
-        .corner_radius(20)
-        .inner_margin(egui::Margin::symmetric(10, 5))
-        .show(ui, |ui| {
-            ui.label(RichText::new(format!("●  {label}")).color(color).strong());
-        });
 }
 
 pub fn offline_badge(ui: &mut egui::Ui) {

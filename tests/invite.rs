@@ -1,4 +1,4 @@
-use super::*;
+use super::{super::local_ip, *};
 use std::thread;
 
 #[test]

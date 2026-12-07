@@ -1,5 +1,5 @@
 //! Invitations carry only a version marker. The source address must be a current EasyTier peer.
-use super::{Targets, address};
+use super::Targets;
 use crate::{Peer, Snapshot};
 use std::{
     io::{self, Read, Write},
@@ -14,13 +14,6 @@ const TIMEOUT: Duration = Duration::from_secs(6);
 const MAX_PENDING: usize = 8;
 const COOLDOWN: Duration = Duration::from_secs(15);
 const VALID_FOR: Duration = Duration::from_secs(60);
-
-pub fn local_ip(view: &Snapshot) -> Option<Ipv4Addr> {
-    if view.lease_conflict() {
-        return None;
-    }
-    address(view.local()?)
-}
 
 pub fn send(targets: Targets) -> io::Result<()> {
     send_to(targets.local, SocketAddrV4::new(targets.peer, PORT).into())

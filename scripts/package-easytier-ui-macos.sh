@@ -40,6 +40,9 @@ mkdir -p "$bin"
 /usr/bin/install -m 755 "$core" "$bin/easytier-core"
 /usr/bin/install -m 755 "$cli" "$bin/easytier-cli"
 write_icon
+if [ -n "${LOCAL_PROFILE:-}" ]; then
+    /usr/bin/install -m 600 "$LOCAL_PROFILE" "$resources/network.toml"
+fi
 cat > "$bundle/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">

@@ -26,6 +26,7 @@ enum Page {
 impl Panel {
     pub(super) fn button(&mut self, ui: &mut egui::Ui) {
         if ui.button("设置").clicked() {
+            self.rustdesk.detect();
             self.page = Page::Overview;
         }
     }
@@ -34,6 +35,7 @@ impl Panel {
         if matches!(self.page, Page::Closed) {
             return;
         }
+        self.rustdesk.poll(context);
         let modal = egui::Modal::new(egui::Id::new("settings"))
             .backdrop_color(Color32::from_rgba_unmultiplied(20, 38, 66, 112))
             .frame(theme::card().corner_radius(16).inner_margin(24).shadow(egui::Shadow {
@@ -46,7 +48,7 @@ impl Panel {
                 ui.set_width(420.0);
                 ui.visuals_mut().widgets.noninteractive.bg_stroke.color = theme::BORDER;
                 match &mut self.page {
-                    Page::Overview => overview(ui, login.password_required()),
+                    Page::Overview => overview(ui, login.password_required(), &self.rustdesk),
                     Page::RustDesk => self.rustdesk.show(ui),
                     Page::Change(form) => form.show(ui, login),
                     Page::Toggle(form) => form.show(ui, login),
@@ -75,15 +77,14 @@ fn description(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).color(theme::MUTED));
 }
 
-fn overview(ui: &mut egui::Ui, required: bool) -> Option<Page> {
+fn overview(ui: &mut egui::Ui, required: bool, rustdesk: &RustDesk) -> Option<Page> {
     dialog_title(ui, "设置");
     ui.add_space(8.0);
     let login = login_row(ui, required);
     ui.separator();
-    let rustdesk =
-        setting_row(ui, "RustDesk 局域网直连", "允许通过 IP 连接本机", |ui| {
-            ui.button("配置直连").clicked().then_some(Page::RustDesk)
-        });
+    let rustdesk = setting_row(ui, "RustDesk 局域网直连", rustdesk.status(), |ui| {
+        ui.button("配置直连").clicked().then_some(Page::RustDesk)
+    });
     let close = footer(ui, |ui| ui.button("关闭").clicked().then_some(Page::Closed));
     login.or(rustdesk).or(close)
 }

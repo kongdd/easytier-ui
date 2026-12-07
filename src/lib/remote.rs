@@ -1,8 +1,10 @@
 //! RustDesk direct-IP handoff. EasyTier never accepts or authorizes sessions.
 #[cfg(all(feature = "gui", any(windows, target_os = "macos")))]
 mod direct_ip;
+#[cfg(all(feature = "gui", windows))]
+pub use direct_ip::run_windows_direct_ip_helper;
 #[cfg(all(feature = "gui", any(windows, target_os = "macos")))]
-pub use direct_ip::set_direct_ip;
+pub use direct_ip::{read_direct_ip, saved_direct_ip, set_direct_ip};
 #[cfg(any(test, all(feature = "gui", any(windows, target_os = "macos"))))]
 pub mod invite;
 
@@ -26,6 +28,14 @@ pub fn ready(connection: &Connection, profile: Option<&ProfileInfo>) -> bool {
         && profile.is_some_and(ProfileInfo::uses_tun)
 }
 
+/// The VPN address must be usable and must not belong to another node.
+pub fn local_ip(view: &Snapshot) -> Option<Ipv4Addr> {
+    if view.local_ipv4_conflict().is_some() {
+        return None;
+    }
+    address(view.local()?)
+}
+
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub struct Targets {
     local: Ipv4Addr,
@@ -35,10 +45,9 @@ pub struct Targets {
 impl Targets {
     /// `peer` is the row from `view` the user selected.
     pub fn for_peer(view: &Snapshot, peer: &Peer) -> Option<Self> {
-        let local = address(view.local()?)?;
+        let local = local_ip(view)?;
         let peer_ip = address(peer)?;
-        (!peer.is_local() && !view.lease_conflict() && view.has_route_to(peer_ip))
-            .then_some(Self { local, peer: peer_ip })
+        (!peer.is_local() && view.has_route_to(peer_ip)).then_some(Self { local, peer: peer_ip })
     }
 
     pub fn invitation(self) -> String {

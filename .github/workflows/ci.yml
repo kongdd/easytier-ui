@@ -18,6 +18,8 @@ jobs:
           components: rustfmt
       - name: Check formatting
         run: cargo fmt --all --check
+      - name: Check macOS installer prerequisite
+        run: sh tests/macos-installer.sh
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
       - name: Test with coverage
@@ -38,3 +40,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Test Windows desktop and library
         run: cargo test --workspace --features gui
+      - name: Compile Windows installer
+        shell: cmd
+        run: |
+          curl.exe -fsSL --retry 3 https://github.com/jrsoftware/issrc/releases/download/is-6_5_4/innosetup-6.5.4.exe -o "%RUNNER_TEMP%\inno.exe" || exit /b 1
+          certutil -hashfile "%RUNNER_TEMP%\inno.exe" SHA256 | findstr /i /x "fa73bf47a4da250d185d07561c2bfda387e5e20db77e4570004cf6a133cc10b1" >nul || exit /b 1
+          start "" /wait "%RUNNER_TEMP%\inno.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART "/DIR=%RUNNER_TEMP%\inno" || exit /b 1
+          call tests\windows-installer.cmd "%RUNNER_TEMP%\inno\ISCC.exe"

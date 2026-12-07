@@ -166,6 +166,11 @@ impl Connection {
         self.active.as_ref()?.sample.snapshot.as_deref()
     }
 
+    /// Only report conflicts that persist across fresh samples.
+    pub fn persistent_local_ipv4_conflict(&self) -> Option<Ipv4Addr> {
+        self.active.as_ref()?.sample.persistent_conflict
+    }
+
     pub fn refresh_failed(&self) -> bool {
         self.active.as_ref().is_some_and(|active| active.sample.failed)
     }

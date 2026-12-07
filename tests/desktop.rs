@@ -19,6 +19,7 @@ fn connection_page_distinguishes_input_from_profile_details_and_keeps_connect_in
     let mut app = App {
         connection: Connection::new(dir.path().join("easytier-core")),
         draft: Draft { hostname: "Mac".into(), ..Draft::default() },
+        bundled_profile: None,
         selected: None,
         system_hostname: "Mac".into(),
         error: Some("配置加载失败。\n".repeat(30)),
@@ -57,6 +58,77 @@ fn connection_page_distinguishes_input_from_profile_details_and_keeps_connect_in
             assert!(action.bottom() < size[1] - 20.0);
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn desktop_auto_connects_to_bundled_network_and_stays_on_dashboard() {
+    use std::{os::unix::fs::PermissionsExt, thread, time::Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let contents = dir.path().join("EasyTier UI.app/Contents");
+    let executable = contents.join("MacOS/easytier-ui");
+    let resources = contents.join("Resources");
+    assert!(bundled_profile(&executable).unwrap().is_none());
+    fs::create_dir_all(&resources).unwrap();
+    let profile = resources.join("network.toml");
+    fs::write(&profile, "[network_identity]\nnetwork_name = 'bundled-network'\n").unwrap();
+    for (name, script) in [
+        (
+            "easytier-core",
+            "#!/bin/sh\nfor arg; do [ \"$arg\" != --check-config ] || exit 0; done\nexec sleep 30\n",
+        ),
+        ("easytier-cli", "#!/bin/sh\nprintf '[]'\n"),
+    ] {
+        let path = profile.with_file_name(name);
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let mut desktop = desktop_with_record(&dir.path().join("login"), &profile);
+    desktop.profile = None;
+    desktop.app.bundled_profile = bundled_profile(&executable).unwrap();
+    let context = egui::Context::default();
+    theme::install(&context);
+    let locked = render_desktop(&mut desktop, &context, vec![]);
+    assert!(text_bounds(&locked, "组网节点").is_none());
+    assert_eq!(desktop.app.connection.status(), Status::Stopped);
+
+    desktop.enter();
+    assert_eq!(desktop.app.selected.as_ref().unwrap().0, profile);
+    assert_eq!(desktop.app.connection.status(), Status::Checking);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let running = loop {
+        let output = render_desktop(&mut desktop, &context, vec![]);
+        assert!(text_bounds(&output, "连接设置").is_none());
+        assert!(text_bounds(&output, "组网节点").is_some());
+        if desktop.app.connection.status() == Status::Running {
+            break output;
+        }
+        assert!(Instant::now() < deadline, "{:?}", desktop.app.error);
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(text_bounds(&running, "bundled-network").is_some());
+    let summary_top = text_bounds(&running, "组网名称").unwrap().0.top();
+    assert!(summary_top < 76.0, "summary starts at {summary_top}");
+    assert!(text_bounds(&running, "EasyTier").is_none());
+    assert!(text_bounds(&running, "虚拟组网").is_none());
+    let [refresh, disconnect, settings] =
+        ["刷新节点", "断开", "设置"].map(|label| text_bounds(&running, label).unwrap().0);
+    for button in [refresh, disconnect] {
+        assert!((button.center().y - settings.center().y).abs() < 2.0);
+    }
+    click(&mut desktop, &context, &running, "断开");
+    let offline = render_desktop(&mut desktop, &context, vec![]);
+    assert_eq!(desktop.app.connection.status(), Status::Stopped);
+    assert!(text_bounds(&offline, "组网节点").is_some());
+    assert!(text_bounds(&offline, "连接设置").is_none());
+    let status = text_bounds(&offline, "● 未连接").unwrap().0;
+    let connect = text_bounds(&offline, "连接").unwrap().0;
+    assert!(status.right() < connect.left());
+    assert!((status.center().y - connect.center().y).abs() < 2.0);
+    click(&mut desktop, &context, &offline, "连接");
+    assert_eq!(desktop.app.connection.status(), Status::Checking);
 }
 
 #[test]
@@ -163,7 +235,7 @@ fn desktop_skips_login_on_a_trusted_device_and_can_restore_it() {
 }
 
 #[test]
-fn desktop_opens_rustdesk_direct_ip_controls_from_settings() {
+fn desktop_shows_rustdesk_status_before_opening_direct_ip_controls() {
     let dir = tempfile::tempdir().unwrap();
     let record = dir.path().join("login");
     let mut login = Login::open(record.clone()).unwrap();
@@ -173,30 +245,44 @@ fn desktop_opens_rustdesk_direct_ip_controls_from_settings() {
     let mut desktop = desktop_with_record(&record, &dir.path().join("network.toml"));
     let context = egui::Context::default();
     theme::install(&context);
-    let overview = open_settings(&mut desktop, &context);
+    let mut overview = open_settings(&mut desktop, &context);
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let status = loop {
+        if let Some(status) = ["当前状态：已开启", "当前状态：已关闭", "当前状态：未知"]
+            .into_iter()
+            .find(|status| text_bounds(&overview, status).is_some())
+        {
+            break status;
+        }
+        assert!(std::time::Instant::now() < deadline, "settings did not detect RustDesk status");
+        std::thread::sleep(Duration::from_millis(10));
+        overview = render_desktop(&mut desktop, &context, vec![]);
+    };
     assert_settings_layout(
         &context,
         &overview,
-        &["密码登录", "修改密码", "开启密码登录", "RustDesk 局域网直连", "配置直连", "关闭"],
+        &[
+            "密码登录",
+            "修改密码",
+            "开启密码登录",
+            "RustDesk 局域网直连",
+            status,
+            "配置直连",
+            "关闭",
+        ],
     );
     let password = assert_setting_row(&overview, "密码登录", "启动时无需密码", "开启密码登录");
-    let rustdesk =
-        assert_setting_row(&overview, "RustDesk 局域网直连", "允许通过 IP 连接本机", "配置直连");
+    let rustdesk = assert_setting_row(&overview, "RustDesk 局域网直连", status, "配置直连");
     assert!(password.bottom() < rustdesk.top());
     assert!((password.right() - rustdesk.right()).abs() <= 2.0);
 
     click(&mut desktop, &context, &overview, "配置直连");
+    render_desktop(&mut desktop, &context, vec![]);
     let controls = render_desktop(&mut desktop, &context, vec![]);
-    assert_settings_layout(
-        &context,
-        &controls,
-        &["RustDesk 直接 IP 访问", "启用直连", "关闭直连", "返回设置"],
-    );
-    let back = text_bounds(&controls, "返回设置").unwrap().0;
-    let enable = text_bounds(&controls, "启用直连").unwrap().0;
-    assert!(back.right() < enable.left() && (back.center().y - enable.center().y).abs() <= 2.0);
+    assert_settings_layout(&context, &controls, &["RustDesk 直接 IP 访问", "返回设置"]);
     click(&mut desktop, &context, &controls, "返回设置");
     let overview = render_desktop(&mut desktop, &context, vec![]);
+    assert!(text_bounds(&overview, status).is_some());
     click(&mut desktop, &context, &overview, "关闭");
     assert!(text_bounds(&render_desktop(&mut desktop, &context, vec![]), "配置直连").is_none());
 }
@@ -278,6 +364,7 @@ fn desktop_with_record(record: &std::path::Path, profile: &std::path::Path) -> D
         App {
             connection: Connection::new(profile.with_file_name("easytier-core")),
             draft: Draft::default(),
+            bundled_profile: None,
             selected: None,
             system_hostname: "Mac".into(),
             error: None,
@@ -343,6 +430,124 @@ fn peer(ip: &str, cost: &str) -> easytier_ui::Peer {
 }
 
 #[test]
+fn peer_columns_fit_typical_values_in_a_compact_view() {
+    let view = easytier_ui::Snapshot {
+        peers: vec![easytier_ui::Peer {
+            hostname: "kong-MacAir.local".into(),
+            protocol: "udp".into(),
+            latency: "123".into(),
+            upload: "137.32 kB".into(),
+            download: "44.05 MB".into(),
+            loss: "0.0%".into(),
+            nat: "Symmetric".into(),
+            version: "2.7.1-abcdef0".into(),
+            ..peer("192.168.123.254/24", "relay(2)")
+        }],
+    };
+    let context = egui::Context::default();
+    theme::install(&context);
+    let screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(920.0, 430.0)));
+    let render = || {
+        context.run(egui::RawInput { screen_rect, ..Default::default() }, |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                peers::table(ui, Some(&view), None, false, &Default::default());
+            });
+        })
+    };
+    render();
+    let output = render();
+    let labels = [
+        "192.168.123.254/24",
+        "kong-MacAir.local",
+        "relay(2)",
+        "udp",
+        "warn",
+        "123 ms",
+        "137.32 kB",
+        "44.05 MB",
+        "0.0%",
+        "Symmetric",
+        "2.7.1-abcdef0",
+    ];
+    for label in labels {
+        assert!(output.shapes.iter().any(|shape| {
+            matches!(&shape.shape, Shape::Text(text) if text.galley.job.text == label
+                && !text.galley.elided && shape.clip_rect.contains_rect(text.visual_bounding_rect()))
+        }), "{label} should be fully visible");
+    }
+}
+
+#[test]
+fn peer_table_spreads_columns_evenly_when_resized() {
+    let version = "2.7.1-0d9c52b1~-20261115";
+    let view = easytier_ui::Snapshot {
+        peers: vec![
+            easytier_ui::Peer { version: version.into(), ..peer("10.144.77.1/24", "local") },
+            peer("10.144.77.2/24", "p2p"),
+        ],
+    };
+    let context = egui::Context::default();
+    theme::install(&context);
+    let render = |width| {
+        let screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 430.0)));
+        context.run(egui::RawInput { screen_rect, ..Default::default() }, |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                peers::table(ui, Some(&view), None, true, &Default::default());
+            });
+        })
+    };
+    let headers = [
+        "虚拟 IPv4",
+        "主机名",
+        "远程",
+        "路由",
+        "协议",
+        "Log",
+        "延迟",
+        "累计发送",
+        "累计接收",
+        "丢包",
+        "NAT 类型",
+        "版本",
+    ];
+    let layout_at = |width| {
+        render(width);
+        let output = render(width);
+        let centers = headers.map(|header| text_bounds(&output, header).unwrap().0.center());
+        let containing = |fill: egui::Color32| {
+            output.shapes.iter().find_map(|shape| match &shape.shape {
+                Shape::Rect(rect) if rect.fill == fill && rect.rect.contains(centers[0]) => {
+                    Some(rect.rect)
+                }
+                _ => None,
+            })
+        };
+        let band = containing(theme::BORDER).expect("header band");
+        let card = containing(egui::Color32::WHITE).expect("table card");
+        assert!((band.width() - (card.width() - 36.0)).abs() < 8.0);
+        (centers, output)
+    };
+    let (compact, _) = layout_at(920.0);
+    for width in [1380.0, 2400.0] {
+        let (wide, output) = layout_at(width);
+        let share = (width - 920.0) / (headers.len() - 1) as f32;
+        for (i, (wide, compact)) in wide.windows(2).zip(compact.windows(2)).enumerate() {
+            let growth = (wide[1].x - wide[0].x) - (compact[1].x - compact[0].x);
+            assert!(
+                (0.6 * share..1.8 * share).contains(&growth),
+                "gap after {}: {growth}",
+                headers[i]
+            );
+        }
+        assert!(output.shapes.iter().any(|shape| {
+            matches!(&shape.shape, Shape::Text(text) if text.galley.job.text == version
+                && !text.galley.elided && shape.clip_rect.contains_rect(text.visual_bounding_rect()))
+        }), "long version should be fully visible at width {width}");
+    }
+    assert_eq!(layout_at(920.0).0, compact);
+}
+
+#[test]
 fn remote_menu_is_left_of_route_and_offers_both_directions() {
     use easytier_ui::Snapshot;
 
@@ -396,6 +601,48 @@ fn remote_menu_is_left_of_route_and_offers_both_directions() {
 }
 
 #[test]
+fn duplicate_local_address_is_not_shown_and_remote_waits_for_the_route_to_clear() {
+    use easytier_ui::Snapshot;
+
+    let mut view = Snapshot {
+        peers: vec![
+            peer("10.144.77.1/24", "local"),
+            peer("-", "p2p"),
+            peer("10.144.77.2/24", "relay(2)"),
+            peer("10.144.77.1", "relay(3)"),
+        ],
+    };
+    let context = egui::Context::default();
+    theme::install(&context);
+    let render = |view: &Snapshot| {
+        context.run(egui::RawInput::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                peers::table(ui, Some(view), None, true, &Default::default());
+            });
+        })
+    };
+    for conflict in [true, false] {
+        render(&view);
+        let output = render(&view);
+        assert!(text_bounds(&output, "3 个可见节点").is_some());
+        assert!(text_bounds(&output, "relay(3)").is_none());
+        assert_eq!(
+            output
+                .shapes
+                .iter()
+                .filter(|shape| {
+                    matches!(&shape.shape, Shape::Text(text) if text.galley.job.text == "远程")
+                })
+                .count(),
+            if conflict { 1 } else { 2 },
+        );
+        if conflict {
+            view.peers.pop();
+        }
+    }
+}
+
+#[test]
 fn remote_invitation_requires_a_local_choice() {
     for (button, approved) in [("拒绝", false), ("接受并打开 RustDesk", true)] {
         let context = egui::Context::default();
@@ -430,6 +677,8 @@ fn punch_log_opens_details_for_the_matching_peer() {
             peer("10.144.77.1", "local"),
             Peer { id: Some(20), ..peer("10.144.77.2", "relay(2)") },
             Peer { id: Some(30), ..peer("10.144.77.3", "relay(3)") },
+            peer("10.144.77.4", "relay(4)"),
+            peer("10.144.77.5", "p2p"),
         ],
     };
     let error = PunchError {
@@ -437,7 +686,8 @@ fn punch_log_opens_details_for_the_matching_peer() {
         reason: "Timeout(Elapsed(()))".into(),
     };
     let failure = PunchFailure { errors: [(error, 3)].into() };
-    let logs = [(20, &failure)].into();
+    let empty = PunchFailure::default();
+    let logs = [(20, &failure), (30, &empty)].into();
     let context = egui::Context::default();
     theme::install(&context);
     let screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(560.0, 430.0)));
@@ -451,15 +701,53 @@ fn punch_log_opens_details_for_the_matching_peer() {
 
     render(vec![]);
     let output = render(vec![]);
-    assert!(text_bounds(&output, "Log").is_some());
-    let button = text_bounds(&output, "UDP 报错 3 次").unwrap().0;
+    let header = text_bounds(&output, "Log").unwrap().0;
+    let latency = text_bounds(&output, "延迟").unwrap().0;
+    let log_column = header.left() - 4.0..latency.left() - 4.0;
+    assert!(log_column.end - log_column.start < 60.0);
+    let log_text: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            Shape::Text(text) => {
+                let bounds = text.visual_bounding_rect();
+                (log_column.contains(&bounds.center().x) && bounds.top() >= header.top() - 4.0)
+                    .then_some(text)
+            }
+            _ => None,
+        })
+        .collect();
+    let labels: Vec<_> = log_text.iter().map(|text| text.galley.job.text.as_str()).collect();
+    assert_eq!(labels, ["Log", "ok", "error", "warn", "warn", "ok"]);
+    let ok = &log_text[1].galley.job.sections[0].format;
+    let error = &log_text[2].galley.job.sections[0].format;
+    let warn = &log_text[3].galley.job.sections[0].format;
+    assert!(ok.color.g() > ok.color.r() && ok.underline.is_empty());
+    assert!(error.color.r() > error.color.g() && !error.underline.is_empty());
+    assert!(warn.color.r() > warn.color.g() && warn.color.g() > error.color.g());
+    assert!(!warn.underline.is_empty());
+
+    let link = log_text[2].visual_bounding_rect();
     let route = text_bounds(&output, "relay(2)").unwrap().0;
-    assert!((button.center().y - route.center().y).abs() < 5.0);
-    assert!(text_bounds(&output, "Timeout(Elapsed(()))").is_none());
-    render(click_events(button.center()));
+    assert!((link.center().y - route.center().y).abs() < 5.0);
+    let ok_click = render(click_events(log_text[1].visual_bounding_rect().center()));
+    assert!(text_bounds(&ok_click, "Timeout(Elapsed(()))").is_none());
+    render(click_events(link.center()));
     let details = render(vec![]);
+    assert!(text_bounds(&details, "UDP 报错 3 次").is_some());
     assert!(text_bounds(&details, "select_punch_listener ×3").is_some());
     assert!(text_bounds(&details, "Timeout(Elapsed(()))").is_some());
+
+    for (text, route) in log_text[3..5].iter().zip(["当前路由：relay(3)", "当前路由：relay(4)"])
+    {
+        render(click_events(header.center()));
+        render(vec![]);
+        render(click_events(text.visual_bounding_rect().center()));
+        let details = render(vec![]);
+        assert!(text_bounds(&details, route).is_some(), "missing {route}");
+        assert!(text_bounds(&details, "尚未建立 P2P 直连，当前通过中继通信。").is_some());
+        assert!(text_bounds(&details, "Timeout(Elapsed(()))").is_none());
+    }
 }
 
 #[test]

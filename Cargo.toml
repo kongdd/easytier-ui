@@ -29,8 +29,13 @@ path = "tests/connection.rs"
 name = "cli"
 path = "tests/cli.rs"
 
+[[test]]
+name = "windows_helper"
+path = "tests/windows_helper.rs"
+required-features = ["gui"]
+
 [features]
-gui = ["dep:eframe", "dep:memmap2", "dep:rfd", "dep:ring", "dep:zeroize"]
+gui = ["dep:eframe", "dep:memmap2", "dep:rfd", "dep:ring", "dep:windows-sys", "dep:zeroize"]
 
 [dependencies]
 ring = { version = "0.17", optional = true }
@@ -44,6 +49,19 @@ zeroize = { version = "1", optional = true }
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 eframe = { version = "0.33", optional = true, default-features = false, features = ["default_fonts", "glow"] }
 rfd = { version = "0.17", optional = true, default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", optional = true, features = [
+    "Win32_Globalization",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Registry",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 memmap2 = { version = "0.9", optional = true }

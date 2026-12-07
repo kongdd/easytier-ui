@@ -1,0 +1,26 @@
+#!/bin/sh
+set -eu
+
+target=${3:-}
+case "$target" in
+    /*) ;;
+    *) exit 1 ;;
+esac
+apps="${target%/}/Applications"
+dest="$apps/RustDesk.app"
+[ ! -x "$dest/Contents/MacOS/RustDesk" ] || exit 0
+if [ -e "$dest" ] || [ -L "$dest" ]; then
+    printf 'Repair the existing RustDesk installation: %s\n' "$dest" >&2
+    exit 1
+fi
+
+source="$(/usr/bin/dirname "$0")/RustDesk.app"
+/usr/bin/codesign --verify --deep --strict \
+    -R='identifier "com.carriez.rustdesk" and anchor apple generic and certificate leaf[subject.OU] = "HZF9JMC8YN"' \
+    "$source"
+stage=$(/usr/bin/mktemp -d "$apps/.rustdesk.XXXXXX")
+trap '/bin/rm -rf "$stage"' EXIT
+/usr/bin/ditto --noacl "$source" "$stage/RustDesk.app"
+/usr/sbin/chown -Rh root:wheel "$stage/RustDesk.app"
+/bin/mv -n "$stage/RustDesk.app" "$apps"
+[ -x "$dest/Contents/MacOS/RustDesk" ]

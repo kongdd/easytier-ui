@@ -1,9 +1,10 @@
 use super::theme;
 use easytier_ui::{
-    Snapshot,
+    Peer, Snapshot,
     remote::{
         Targets,
         invite::{self, Inbox, Invitation},
+        local_ip,
     },
 };
 use eframe::egui;
@@ -57,13 +58,12 @@ impl Panel {
         context: &egui::Context,
         view: Option<&Snapshot>,
     ) -> io::Result<()> {
-        let Some((view, ip)) = view.and_then(|view| Some((view, invite::local_ip(view)?))) else {
+        let Some((view, ip)) = view.and_then(|view| Some((view, local_ip(view)?))) else {
             *self = Self::default();
             return Ok(());
         };
         self.ensure_inbox(ip);
-        self.poll_invite(context, view);
-        let Some((peer, targets)) = self.prompt.and_then(|entry| entry.peer(view)) else {
+        let Some((peer, targets)) = self.poll_invite(context, view) else {
             return Ok(());
         };
         let modal = egui::Modal::new(egui::Id::new("remote-invite"))
@@ -108,16 +108,25 @@ impl Panel {
         self.delivery = None;
     }
 
-    fn poll_invite(&mut self, context: &egui::Context, view: &Snapshot) {
-        self.prompt = self.prompt.filter(|entry| entry.peer(view).is_some());
-        if let Some(invitation) =
-            self.inbox.as_mut().and_then(|inbox| inbox.poll(view, self.prompt.is_some()))
-        {
-            self.prompt = Some(invitation);
-            context.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
-                egui::UserAttentionType::Informational,
-            ));
-        }
+    fn poll_invite<'a>(
+        &mut self,
+        context: &egui::Context,
+        view: &'a Snapshot,
+    ) -> Option<(&'a Peer, Targets)> {
+        let current = self.prompt.and_then(|entry| entry.peer(view));
+        let Some(invitation) =
+            self.inbox.as_mut().and_then(|inbox| inbox.poll(view, current.is_some()))
+        else {
+            if current.is_none() {
+                self.prompt = None;
+            }
+            return current;
+        };
+        self.prompt = Some(invitation);
+        context.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+            egui::UserAttentionType::Informational,
+        ));
+        invitation.peer(view)
     }
 }
 

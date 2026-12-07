@@ -5,6 +5,10 @@ mod desktop;
 
 #[cfg(any(windows, target_os = "macos"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(windows)]
+    if let Some(code) = easytier_ui::remote::run_windows_direct_ip_helper() {
+        std::process::exit(code);
+    }
     #[cfg(target_os = "macos")]
     if easytier_ui::connection::run_macos_helper()? {
         return Ok(());

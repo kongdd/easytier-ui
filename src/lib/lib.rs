@@ -51,14 +51,24 @@ impl Snapshot {
         routes.next().is_some_and(|p| usable_cost(&p.cost)) && routes.next().is_none()
     }
 
-    fn lease_conflict(&self) -> bool {
-        self.local()
-            .and_then(Peer::ipv4)
-            .is_some_and(|ip| self.peers.iter().any(|p| !p.is_local() && p.ipv4() == Some(ip)))
+    /// The local IPv4 address, if a non-local route also advertises it.
+    fn local_ipv4_conflict(&self) -> Option<Ipv4Addr> {
+        self.local()?.ipv4().filter(|&ip| self.peers.iter().any(|p| p.advertises(ip)))
+    }
+
+    /// Show the local node first; keep conflicting claims only in the raw snapshot.
+    pub fn visible_peers(&self) -> impl Iterator<Item = &Peer> {
+        let local = self.local();
+        let ip = local.and_then(Peer::ipv4);
+        let remotes = self
+            .peers
+            .iter()
+            .filter(move |p| !p.is_local() && ip.is_none_or(|ip| !p.advertises(ip)));
+        local.into_iter().chain(remotes)
     }
 
     pub fn joined(&self) -> bool {
-        self.peers.iter().any(|peer| !peer.is_local() && usable_cost(&peer.cost))
+        self.visible_peers().any(|peer| !peer.is_local() && usable_cost(&peer.cost))
     }
 }
 
@@ -81,7 +91,7 @@ impl Link {
     ) -> Self {
         match view {
             None => Self::NoSnapshot,
-            Some(s) if s.lease_conflict() => Self::AddressConflict,
+            Some(s) if s.local_ipv4_conflict().is_some() => Self::AddressConflict,
             Some(s) if !s.joined() => Self::Alone,
             Some(s) if !s.has_route_to(teacher) => Self::NoTeacher,
             Some(_) if !probe() => Self::NoReply,
@@ -123,8 +133,13 @@ impl Peer {
         self.cost.trim().eq_ignore_ascii_case("local")
     }
 
-    fn is_relay(&self) -> bool {
+    /// Whether this peer is reached through a relay rather than directly.
+    pub fn is_relay(&self) -> bool {
         is_relay(&self.cost)
+    }
+
+    fn advertises(&self, ip: Ipv4Addr) -> bool {
+        !self.is_local() && self.ipv4() == Some(ip)
     }
 
     fn ipv4(&self) -> Option<Ipv4Addr> {

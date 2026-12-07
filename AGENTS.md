@@ -3,3 +3,4 @@
 - 代码质量有要求，我会逐行审阅每一行代码，要符合一个资深程序员的审美
 - 检查代码修改影响时，使用 `codebase-memory-mcp` 分析调用关系和影响范围
 - 测试放到tests文件夹，功能改完并通过测试后，关闭旧版，运行新版
+- macOS 固定使用 `Mac Helper Local Signing`（`SIGN_IDENTITY=C55E3DD5B11F4C85BC2EB19BE408E19E69F2E90C`），无需再次确认。签名后验证；证书不可用时停止，不换证书或使用临时签名。
