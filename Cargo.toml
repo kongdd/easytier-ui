@@ -5,6 +5,13 @@ edition = "2024"
 # tests/ contains unit-test modules, not standalone integration tests.
 autotests = false
 
+[lib]
+path = "src/lib/lib.rs"
+
+[[bin]]
+name = "easytier"
+path = "src/cli/main.rs"
+
 [[bin]]
 name = "easytier-ip"
 path = "src/easytier-ip.rs"
@@ -17,6 +24,10 @@ required-features = ["gui"]
 [[test]]
 name = "connection"
 path = "tests/connection.rs"
+
+[[test]]
+name = "cli"
+path = "tests/cli.rs"
 
 [features]
 gui = ["dep:eframe", "dep:rfd"]

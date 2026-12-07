@@ -1,0 +1,105 @@
+diff --git a/easytier-core/src/management/mod.rs b/easytier-core/src/management/mod.rs
+index b4ebad8..dff1052 100644
+--- a/easytier-core/src/management/mod.rs
++++ b/easytier-core/src/management/mod.rs
+@@ -17,6 +17,8 @@ use crate::{
+ };
+ #[cfg(all(feature = "management", target_os = "wasi"))]
+ use easytier_proto::api::config::ConfigRpcServer;
++#[cfg(feature = "management")]
++use easytier_proto::api::instance::StatsRpcServer;
+ use easytier_proto::api::instance::{ConnectorManageRpcServer, PeerManageRpcServer};
+ 
+ pub use crate::instance::manager::{
+@@ -63,6 +65,8 @@ pub fn register_read_only_management_rpc<F, H>(
+     H: CoreInstanceHost,
+ {
+     let rpc = InstanceManagementRpc::<F>::new(manager);
++    #[cfg(feature = "management")]
++    registry.register(StatsRpcServer::new(rpc.clone()), "");
+     registry.register(PeerManageRpcServer::new(rpc.clone()), "");
+     registry.register(ConnectorManageRpcServer::new(rpc), "");
+ }
+diff --git a/easytier/src/core.rs b/easytier/src/core.rs
+index 198c0ab..36fdff3 100644
+--- a/easytier/src/core.rs
++++ b/easytier/src/core.rs
+@@ -13,7 +13,7 @@ use crate::{
+     },
+     instance::factory::native_cli_instance_manager,
+     proto::common::{CompressionAlgoPb, Flags, FlagsPatch, SecureModeConfig},
+-    rpc_service::ApiRpcServer,
++    rpc_service::{ApiRpcServer, ReadOnlyApiRpcServer},
+     utils::panic::setup_panic_handler,
+     web_client,
+ };
+@@ -513,6 +513,10 @@ struct RpcPortalOptions {
+         help = t!("core_clap.rpc_portal_whitelist").to_string(),
+     )]
+     rpc_portal_whitelist: Option<Vec<IpCidr>>,
++
++    /// Expose only status queries, not instance management.
++    #[arg(long)]
++    read_only_rpc: bool,
+ }
+ 
+ impl Cli {
+@@ -1258,13 +1262,15 @@ async fn run_main(mut cli: Cli) -> anyhow::Result<()> {
+             .with_config_path(cli.config_dir.clone()),
+     );
+ 
+-    let _rpc_server = ApiRpcServer::new(
+-        cli.rpc_portal_options.rpc_portal,
+-        cli.rpc_portal_options.rpc_portal_whitelist,
+-        manager.clone(),
+-    )?
+-    .serve()
+-    .await?;
++    let rpc = cli.rpc_portal_options;
++    let (_status_server, _management_server) = if rpc.read_only_rpc {
++        let server =
++            ReadOnlyApiRpcServer::new(rpc.rpc_portal, rpc.rpc_portal_whitelist, manager.clone())?;
++        (Some(server.serve().await?), None)
++    } else {
++        let server = ApiRpcServer::new(rpc.rpc_portal, rpc.rpc_portal_whitelist, manager.clone())?;
++        (None, Some(server.serve().await?))
++    };
+ 
+     let _web_client = if let Some(config_server_url_s) = cli.config_server.as_ref() {
+         let wc = web_client::run_web_client(
+diff --git a/easytier/src/host_runtime.rs b/easytier/src/host_runtime.rs
+index f3cfad0..d86bd72 100644
+--- a/easytier/src/host_runtime.rs
++++ b/easytier/src/host_runtime.rs
+@@ -87,6 +87,7 @@ impl ConnectorRuntime for NativeHostRuntime {
+     ) -> anyhow::Result<ConnectedByteStream<RuntimeTcpSocket>> {
+         #[cfg(unix)]
+         if url.scheme() == "unix" {
++            anyhow::ensure!(!cfg!(target_os = "macos"), "Unix peer sockets are disabled");
+             let stream = tokio::net::UnixStream::connect(url.path()).await?;
+             let local_url = stream
+                 .local_addr()
+diff --git a/easytier/src/instance/listeners.rs b/easytier/src/instance/listeners.rs
+index 1192e83..ac23040 100644
+--- a/easytier/src/instance/listeners.rs
++++ b/easytier/src/instance/listeners.rs
+@@ -19,7 +19,7 @@ impl ExternalListenerFactory<AcceptedTransport<RuntimeTcpSocket>>
+     fn supports_scheme(&self, scheme: &str) -> bool {
+         match scheme {
+             "faketcp" => cfg!(feature = "faketcp"),
+-            "unix" => cfg!(unix),
++            "unix" => cfg!(all(unix, not(target_os = "macos"))),
+             _ => false,
+         }
+     }
+@@ -35,7 +35,9 @@ impl ExternalListenerFactory<AcceptedTransport<RuntimeTcpSocket>>
+                 NetNS::from_socket_context(&request.socket_context),
+             )),
+             #[cfg(unix)]
+-            "unix" => Box::new(RuntimeUnixStreamListener::new(request.url)),
++            "unix" if !cfg!(target_os = "macos") => {
++                Box::new(RuntimeUnixStreamListener::new(request.url))
++            }
+             scheme => unreachable!("core requested unsupported external listener: {scheme}"),
+         }
+     }

@@ -29,6 +29,31 @@ pub fn default_profile(dir: &Path) -> io::Result<Option<PathBuf>> {
     Ok(selected)
 }
 
+/// Copy a profile with proactive P2P while leaving relay available.
+pub fn p2p_profile(path: &Path) -> io::Result<tempfile::NamedTempFile> {
+    let mut config: toml::Table = fs::read_to_string(path)?
+        .parse()
+        .map_err(|_| io::Error::other("无法读取 EasyTier TOML"))?;
+    let flags = config
+        .entry("flags")
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+        .as_table_mut()
+        .ok_or_else(|| io::Error::other("flags 不是 TOML 表"))?;
+    for flag in [
+        "disable_p2p",
+        "lazy_p2p",
+        "p2p_only",
+        "disable_udp_hole_punching",
+        "disable_tcp_hole_punching",
+    ] {
+        flags.insert(flag.into(), false.into());
+    }
+    flags.insert("need_p2p".into(), true.into());
+    let mut copy = tempfile::NamedTempFile::new()?;
+    copy.write_all(config.to_string().as_bytes())?;
+    Ok(copy)
+}
+
 #[derive(Default)]
 pub struct Draft {
     pub hostname: String,

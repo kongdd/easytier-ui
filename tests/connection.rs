@@ -111,6 +111,7 @@ mod unix {
     use easytier_ui::connection::{Connection, Status};
     use std::{
         fs,
+        net::TcpListener,
         os::unix::fs::PermissionsExt,
         path::Path,
         thread,
@@ -151,23 +152,47 @@ fi
 cd "$(dirname "$0")" || exit 1
 [ "$1" = -n ] && [ "$2" = "$(head -n 2 active | tail -n 1)" ] || exit 2
 [ "$3" = -p ] && [ "$4" = "$(head -n 1 active)" ] || exit 2
-[ "$5" = -o ] && [ "$6" = json ] && [ "$7" = peer ] || exit 2
-if [ -f offline ]; then
-    printf 'failed\n' >> attempts
-    exit 3
-fi
-printf '[{"hostname":"%s","cost":"Local","ipv4":"10.0.0.1","cidr":"10.0.0.1/24","version":"2.7.1"},{"hostname":"peer","cost":"p2p"}]' "$(tail -n 1 active)"
+[ "$5" = -o ] && [ "$6" = json ] || exit 2
+case "$7:$8" in
+peer:)
+    if [ -f offline ]; then
+        printf 'failed\n' >> attempts
+        exit 3
+    fi
+    cost=p2p
+    [ ! -f relay ] || cost='relay(2)'
+    printf '[{"id":"10","hostname":"%s","cost":"Local","ipv4":"10.0.0.1","cidr":"10.0.0.1/24","version":"2.7.1"},{"id":"20","hostname":"peer","cost":"%s"}]' "$(tail -n 1 active)" "$cost"
+    ;;
+stats:show)
+    if [ -f punch-error ]; then
+        printf '%s' '[{"name":"peer_rpc_errors","value":"1","labels":{"src_peer_id":"20","dst_peer_id":"10","service_name":"UdpHolePunchRpc","status":"error","method_name":"<Nil>"}}]'
+    else
+        printf '[]'
+    fi
+    touch stats-polled
+    ;;
+*) exit 2 ;;
+esac
 "#,
         );
         Connection::new(dir.join("fake core"))
     }
 
     fn until(mut ready: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(8);
         while !ready() {
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    fn process_alive(pid: &str) -> bool {
+        std::process::Command::new("/bin/kill")
+            .args(["-0", pid])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success()
     }
 
     #[test]
@@ -242,12 +267,70 @@ printf '[{"hostname":"%s","cost":"Local","ipv4":"10.0.0.1","cidr":"10.0.0.1/24",
         assert_eq!(connection.status(), Status::Stopped);
         assert!(connection.snapshot().is_none());
         assert!(!connection.refresh_failed());
-        let status = std::process::Command::new("/bin/kill")
-            .args(["-0", &pid])
-            .stderr(std::process::Stdio::null())
-            .status()
-            .unwrap();
-        assert!(!status.success());
+        assert!(!process_alive(&pid));
+        assert_eq!(fs::read_to_string(profile).unwrap(), original);
+    }
+
+    #[test]
+    fn punch_retry_requires_an_error_on_a_relay_and_replaces_only_the_current_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name| dir.path().join(name);
+        let profile = path("profile.toml");
+        let original = "# accepted by fixture\n";
+        fs::write(&profile, original).unwrap();
+        fs::write(path("relay"), "").unwrap();
+        let mut connection = fake_core(dir.path());
+        connection.connect(&profile, "本机").unwrap();
+        until(|| {
+            connection.poll().unwrap();
+            connection.snapshot().is_some() && path("stats-polled").exists()
+        });
+        assert!(connection.retry_punch(20).is_err());
+        assert_eq!(connection.punch_failures().count(), 0);
+
+        fs::write(path("punch-error"), "").unwrap();
+        until(|| {
+            connection.poll().unwrap();
+            connection.punch_failures().next().is_some()
+        });
+        let (id, peer, failure) = connection.punch_failures().next().unwrap();
+        assert_eq!((id, peer.hostname.as_str(), failure.unrecognized), (20, "peer", 1));
+        assert!(connection.retry_punch(99).is_err());
+
+        fs::remove_file(path("relay")).unwrap();
+        connection.refresh_now();
+        until(|| {
+            connection.poll().unwrap();
+            connection.punch_failures().next().is_none()
+        });
+        assert!(connection.retry_punch(20).is_err());
+        fs::write(path("relay"), "").unwrap();
+        connection.refresh_now();
+        until(|| {
+            connection.poll().unwrap();
+            connection.punch_failures().next().is_some()
+        });
+
+        let first = fs::read_to_string(path("active")).unwrap();
+        let pid = fs::read_to_string(profile.with_extension("toml.pid")).unwrap();
+        let old_rpc = TcpListener::bind(first.lines().next().unwrap()).unwrap();
+        fs::remove_file(path("punch-error")).unwrap();
+        connection.retry_punch(20).unwrap();
+        assert!(!process_alive(&pid));
+        assert_eq!(connection.status(), Status::Retrying);
+        assert!(connection.snapshot().is_none());
+        assert!(connection.retry_punch(20).is_err());
+        connection.poll().unwrap();
+        assert_eq!(connection.status(), Status::Retrying);
+        drop(old_rpc);
+        until(|| {
+            connection.poll().unwrap();
+            connection.snapshot().is_some()
+        });
+        let second = fs::read_to_string(path("active")).unwrap();
+        assert_ne!(first.lines().nth(1), second.lines().nth(1));
+        assert_eq!(second.lines().nth(2), Some("本机"));
+        assert_eq!(connection.punch_failures().count(), 0);
         assert_eq!(fs::read_to_string(profile).unwrap(), original);
     }
 

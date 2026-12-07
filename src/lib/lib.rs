@@ -1,4 +1,5 @@
 pub mod connection;
+pub mod inspect;
 pub mod profile;
 
 use std::fmt;
@@ -16,6 +17,7 @@ const MAX_OUTPUT: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct Peer {
+    pub id: Option<u32>,
     pub hostname: String,
     pub ip: String,
     pub cidr: String,
@@ -122,19 +124,25 @@ impl Peer {
         self.cost.trim().eq_ignore_ascii_case("local")
     }
 
+    fn is_relay(&self) -> bool {
+        is_relay(&self.cost)
+    }
+
     fn ipv4(&self) -> Option<Ipv4Addr> {
         self.ip.trim().split('/').next()?.parse().ok()
     }
 }
 
 fn usable_cost(cost: &str) -> bool {
-    let cost = cost.trim();
-    cost == "p2p"
-        || cost
-            .strip_prefix("relay(")
-            .and_then(|s| s.strip_suffix(')'))
-            .and_then(|s| s.parse::<u32>().ok())
-            .is_some_and(|hops| hops > 1)
+    cost.trim() == "p2p" || is_relay(cost)
+}
+
+fn is_relay(cost: &str) -> bool {
+    cost.trim()
+        .strip_prefix("relay(")
+        .and_then(|s| s.strip_suffix(')'))
+        .and_then(|s| s.parse::<u32>().ok())
+        .is_some_and(|hops| hops > 1)
 }
 
 impl fmt::Display for Snapshot {
@@ -187,6 +195,7 @@ fn parse_peers(bytes: &[u8]) -> Option<Snapshot> {
             cidr.clone_from(&ip);
         }
         peers.push(Peer {
+            id: field(row, "id").parse().ok(),
             hostname: field(row, "hostname"),
             ip,
             cidr,
@@ -212,15 +221,16 @@ fn parse_snapshot(bytes: &[u8], expected_ip: Ipv4Addr) -> Option<Snapshot> {
 
 /// Query the CLI using a caller-configured command, accepting only the expected local node.
 pub fn snapshot(cli: Command, rpc: SocketAddr, expected_ip: Ipv4Addr) -> Option<Snapshot> {
-    parse_snapshot(&query_peers(cli, rpc)?, expected_ip)
+    parse_snapshot(&query_json(cli, rpc, &["peer"])?, expected_ip)
 }
 
-fn query_peers(mut cli: Command, rpc: SocketAddr) -> Option<Vec<u8>> {
+fn query_json(mut cli: Command, rpc: SocketAddr, args: &[&str]) -> Option<Vec<u8>> {
     let deadline = Instant::now() + TIMEOUT;
     let mut child = cli
         .arg("-p")
         .arg(rpc.to_string())
-        .args(["-o", "json", "peer"])
+        .args(["-o", "json"])
+        .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -264,5 +274,5 @@ fn query_peers(mut cli: Command, rpc: SocketAddr) -> Option<Vec<u8>> {
 }
 
 #[cfg(test)]
-#[path = "../tests/monitor.rs"]
+#[path = "../../tests/monitor.rs"]
 mod tests;

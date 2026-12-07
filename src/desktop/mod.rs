@@ -61,7 +61,8 @@ impl App {
         let (label, accent) = match (status, self.connection.snapshot()) {
             (Status::Stopped, _) => ("未连接", theme::PALE),
             (Status::Checking, _) => ("正在检查配置", theme::AMBER),
-            (Status::Authorizing, _) => ("等待管理员授权", theme::AMBER),
+            (Status::Retrying, _) => ("正在重连", theme::AMBER),
+            (Status::Authorizing, _) => ("正在启动特权助手", theme::AMBER),
             (Status::Running, _) if self.connection.refresh_failed() => {
                 ("节点刷新重试中", theme::AMBER)
             }
@@ -79,7 +80,7 @@ impl App {
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let action = match status {
-                        Status::Checking | Status::Authorizing => Some("取消"),
+                        Status::Checking | Status::Authorizing | Status::Retrying => Some("取消"),
                         Status::Running => Some("断开"),
                         Status::Stopped => None,
                     };
@@ -191,15 +192,21 @@ impl App {
         theme::hint(ui, "配置文件包含网络密码，请勿分享。虚拟 IPv4 自动分配。");
     }
 
-    fn dashboard(&self, ui: &mut egui::Ui) {
+    fn dashboard(&mut self, ui: &mut egui::Ui) {
         let view = self.connection.snapshot();
         let local = view.and_then(|view| view.local());
         let network = self.selected.as_ref().map_or("—", |(_, profile)| profile.network());
         peers::summary(ui, network, local, &self.draft.hostname);
         ui.add_space(14.0);
+        let failures = self
+            .connection
+            .punch_failures()
+            .map(|(id, peer, err)| (id, peer.hostname.as_str(), err));
+        let retry = peers::punch_alerts(ui, failures);
         let hint = match self.connection.status() {
             Status::Checking => Some("正在验证 EasyTier 配置。"),
-            Status::Authorizing => Some("请在 macOS 授权窗口中允许创建虚拟网卡。"),
+            Status::Retrying => Some("正在关闭旧连接，准备重新组网。"),
+            Status::Authorizing => Some("首次建立虚拟网卡连接时，请授权安装特权助手。"),
             _ if self.connection.refresh_failed() => Some(if view.is_some() {
                 "正在自动重试，当前显示上次读取的数据。"
             } else {
@@ -209,6 +216,12 @@ impl App {
             _ => None,
         };
         peers::table(ui, view, hint);
+        if let Some(peer) = retry {
+            self.error = self.connection.retry_punch(peer).err().map(|err| err.to_string());
+        }
+        if let Some(error) = &self.error {
+            theme::notice(ui, error);
+        }
     }
 }
 

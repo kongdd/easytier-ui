@@ -1,5 +1,5 @@
 use super::theme;
-use easytier_ui::{Peer, Snapshot};
+use easytier_ui::{Peer, Snapshot, connection::PunchFailure};
 use eframe::egui::{self, Color32, RichText};
 
 const COLUMNS: [(&str, f32); 10] = [
@@ -27,6 +27,40 @@ pub fn summary(ui: &mut egui::Ui, network: &str, local: Option<&Peer>, hostname:
             theme::caption(ip_col, "虚拟 IPv4", shown(local.map_or("", |p| &p.cidr)));
         });
     });
+}
+
+pub fn punch_alerts<'a>(
+    ui: &mut egui::Ui,
+    failures: impl Iterator<Item = (u32, &'a str, PunchFailure)>,
+) -> Option<u32> {
+    let mut failures = failures.peekable();
+    failures.peek()?;
+    let mut retry = None;
+    theme::card().show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("punch-errors").max_height(96.0).show(ui, |ui| {
+            for (id, name, err) in failures {
+                if punch_alert(ui, name, err) {
+                    retry = Some(id);
+                }
+            }
+        });
+    });
+    ui.add_space(8.0);
+    retry
+}
+
+fn punch_alert(ui: &mut egui::Ui, name: &str, err: PunchFailure) -> bool {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(format!("{name}：UDP 打洞信令报错 {} 次", err.count)).strong())
+            .on_hover_text("本次连接的错误计数，core 未提供完整报错信息。");
+        if err.unrecognized > 0 {
+            ui.label(format!("{} 次未识别 RPC 服务或方法（<Nil>）", err.unrecognized));
+        }
+        ui.button("重连并重试")
+            .on_hover_text("将短暂断开本窗口的整个组网，再由 EasyTier 尝试直连。")
+            .clicked()
+    })
+    .inner
 }
 
 pub fn table(ui: &mut egui::Ui, view: Option<&Snapshot>, hint: Option<&str>) {
