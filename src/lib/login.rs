@@ -13,6 +13,7 @@ use std::{
 
 // Four-byte mode, 16-byte salt, 32-byte PBKDF2-HMAC-SHA256 digest.
 const REQUIRED: &[u8] = b"ETL1";
+// Read legacy trusted-device records without honoring their password bypass.
 const OPTIONAL: &[u8] = b"ETL0";
 const SALT: Range<usize> = REQUIRED.len()..REQUIRED.len() + 16;
 const DIGEST: RangeFrom<usize> = SALT.end..;
@@ -22,40 +23,17 @@ const MIN_CHARS: usize = 4;
 
 pub struct Login {
     path: PathBuf,
-    mode: Mode,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    Setup,
-    Required,
-    Optional,
+    needs_setup: bool,
 }
 
 impl Login {
-    #[cfg(any(windows, target_os = "macos"))]
-    pub fn local() -> io::Result<Self> {
-        #[cfg(windows)]
-        let dir = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-        #[cfg(target_os = "macos")]
-        let dir = std::env::home_dir().map(|home| home.join("Library/Application Support"));
-        let dir = dir
-            .filter(|path| path.is_absolute())
-            .ok_or_else(|| io::Error::other("无法定位本机登录数据目录"))?;
-        Self::open(dir.join("org.course-assistant.easytier-ui").join("login"))
-    }
-
     pub fn open(path: PathBuf) -> io::Result<Self> {
-        let mode = Verifier::read(&path)?.map_or(Mode::Setup, |record| record.mode());
-        Ok(Self { path, mode })
+        let needs_setup = Verifier::read(&path)?.is_none();
+        Ok(Self { path, needs_setup })
     }
 
     pub fn needs_setup(&self) -> bool {
-        self.mode == Mode::Setup
-    }
-
-    pub fn password_required(&self) -> bool {
-        self.mode != Mode::Optional
+        self.needs_setup
     }
 
     pub fn authenticate(&mut self, password: &str, confirmation: &str) -> io::Result<()> {
@@ -63,41 +41,21 @@ impl Login {
             return self.verifier()?.verify(password);
         }
         validate_password(password, confirmation)?;
-        Verifier::new(password, Mode::Required)?
-            .write_temp(&self.path)?
-            .persist_noclobber(&self.path)?;
-        self.mode = Mode::Required;
+        Verifier::new(password)?.write_temp(&self.path)?.persist_noclobber(&self.path)?;
+        self.needs_setup = false;
         Ok(())
     }
 
     pub fn change_password(&self, current: &str, new: &str, confirmation: &str) -> io::Result<()> {
         validate_password(new, confirmation)?;
-        self.update_verifier(current, |record| Verifier::new(new, record.mode()))
-    }
 
-    pub fn set_password_required(&mut self, required: bool, password: &str) -> io::Result<()> {
-        let mode = if required { Mode::Required } else { Mode::Optional };
-        self.update_verifier(password, |mut record| {
-            record.set_mode(mode);
-            Ok(record)
-        })?;
-        self.mode = mode;
-        Ok(())
-    }
-
-    fn update_verifier(
-        &self,
-        password: &str,
-        update: impl FnOnce(Verifier) -> io::Result<Verifier>,
-    ) -> io::Result<()> {
         // The record is replaced by rename, so lock a stable sibling instead.
         let mut lock_path = self.path.as_os_str().to_os_string();
         lock_path.push(".lock");
         let lock = File::options().write(true).create(true).truncate(false).open(lock_path)?;
         lock.lock()?;
-        let record = self.verifier()?;
-        record.verify(password)?;
-        update(record)?.write_temp(&self.path)?.persist(&self.path)?;
+        self.verifier()?.verify(current)?;
+        Verifier::new(new)?.write_temp(&self.path)?.persist(&self.path)?;
         Ok(())
     }
 
@@ -123,23 +81,14 @@ fn validate_password(password: &str, confirmation: &str) -> io::Result<()> {
 struct Verifier([u8; RECORD_LEN]);
 
 impl Verifier {
-    fn new(password: &str, mode: Mode) -> io::Result<Self> {
+    fn new(password: &str) -> io::Result<Self> {
         let mut record = Self([0; RECORD_LEN]);
-        record.set_mode(mode);
+        record.0[..SALT.start].copy_from_slice(REQUIRED);
         let (header, digest) = record.0.split_at_mut(DIGEST.start);
         let salt = &mut header[SALT];
         SystemRandom::new().fill(salt).map_err(|_| io::Error::other("无法生成登录密码盐值"))?;
         pbkdf2::derive(pbkdf2::PBKDF2_HMAC_SHA256, ROUNDS, salt, password.as_bytes(), digest);
         Ok(record)
-    }
-
-    fn mode(&self) -> Mode {
-        if self.0.starts_with(OPTIONAL) { Mode::Optional } else { Mode::Required }
-    }
-
-    fn set_mode(&mut self, mode: Mode) {
-        let prefix = if mode == Mode::Optional { OPTIONAL } else { REQUIRED };
-        self.0[..SALT.start].copy_from_slice(prefix);
     }
 
     fn read(path: &Path) -> io::Result<Option<Self>> {

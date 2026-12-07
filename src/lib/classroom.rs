@@ -1,0 +1,119 @@
+//! Classroom profiles and roster, using EasyTier for network membership.
+use crate::{
+    Snapshot,
+    remote::{Targets, local_ip},
+};
+use serde::Deserialize;
+use std::io::{self, Write};
+use tempfile::NamedTempFile;
+use uuid::Uuid;
+
+#[cfg(feature = "gui")]
+pub mod api;
+
+const TEACHER: &str = "etui-class-teacher";
+const STUDENT: &str = "etui-class-student:";
+const NETWORK_PREFIX: &str = "etui-class-";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Member<'a> {
+    Teacher,
+    Student(&'a str),
+}
+
+#[derive(Deserialize)]
+pub struct Access {
+    pub code: String,
+    network: String,
+    relay: String,
+    key: String,
+}
+
+impl Access {
+    pub fn profile(&self, teacher: bool) -> io::Result<NamedTempFile> {
+        if !valid_code(&self.code)
+            || !self.network.strip_prefix(NETWORK_PREFIX).is_some_and(valid_code)
+            || !valid_relay(&self.relay)
+            || self.key.len() != 44
+            || !self.key.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
+        {
+            return Err(invalid("课堂服务返回了无效的入网配置"));
+        }
+        let hostname = if teacher {
+            TEACHER.into()
+        } else {
+            format!("{STUDENT}{}", &Uuid::new_v4().simple().to_string()[..8])
+        };
+        let mut config = toml::toml! {
+            hostname = (hostname)
+            dhcp = true
+            listeners = []
+            [network_identity]
+            network_name = (self.network.as_str())
+            [[peer]]
+            uri = (self.relay.as_str())
+            [secure_mode]
+            enabled = true
+            [flags]
+            disable_upnp = true
+            relay_network_whitelist = ""
+        };
+        let (table, key) = if teacher {
+            ("network_identity", "network_secret")
+        } else {
+            ("secure_mode", "local_private_key")
+        };
+        config[table].as_table_mut().unwrap().insert(key.into(), self.key.clone().into());
+        let mut file = NamedTempFile::new()?;
+        file.write_all(config.to_string().as_bytes())?;
+        Ok(file)
+    }
+}
+
+fn valid_code(code: &str) -> bool {
+    code.len() == 32 && code.bytes().all(lower_hex)
+}
+
+fn lower_hex(b: u8) -> bool {
+    b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
+}
+
+/// Students enter only when a classroom teacher is reachable. Never list the local device or relay.
+pub fn roster(view: &Snapshot, is_teacher: bool) -> Option<Vec<(Member<'_>, Targets)>> {
+    local_ip(view)?;
+    let members: Vec<_> = view
+        .visible_peers()
+        .filter_map(|peer| Some((parse_member(&peer.hostname)?, Targets::for_peer(view, peer)?)))
+        .collect();
+    (is_teacher || members.iter().any(|(member, _)| *member == Member::Teacher)).then_some(members)
+}
+
+fn parse_member(hostname: &str) -> Option<Member<'_>> {
+    if hostname == TEACHER {
+        return Some(Member::Teacher);
+    }
+    let id = hostname.strip_prefix(STUDENT)?;
+    (id.len() == 8 && id.bytes().all(lower_hex)).then_some(Member::Student(id))
+}
+
+fn valid_relay(relay: &str) -> bool {
+    let Some((host, port)) = relay.strip_prefix("tcp://").and_then(|s| s.rsplit_once(':')) else {
+        return false;
+    };
+    let valid_host = match host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        Some(ip) => ip.parse::<std::net::Ipv6Addr>().is_ok(),
+        None => {
+            !host.is_empty()
+                && host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        }
+    };
+    valid_host && port.parse::<u16>().is_ok_and(|port| port != 0)
+}
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+#[cfg(test)]
+#[path = "../../tests/classroom.rs"]
+mod tests;

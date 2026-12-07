@@ -2,14 +2,19 @@ mod rustdesk;
 
 use self::rustdesk::RustDesk;
 use super::theme;
-use easytier_ui::login::Login;
+use easytier_ui::{
+    login::Login,
+    startup::{self, Startup},
+};
 use eframe::egui::{self, Color32, RichText};
+use std::io;
 use zeroize::Zeroizing;
 
 #[derive(Default)]
 pub(super) struct Panel {
     page: Page,
     rustdesk: RustDesk,
+    startup_error: Option<String>,
 }
 
 #[derive(Default)]
@@ -19,7 +24,6 @@ enum Page {
     Overview,
     RustDesk,
     Change(PasswordForm),
-    Toggle(LoginSwitch),
     Saved,
 }
 
@@ -31,7 +35,12 @@ impl Panel {
         }
     }
 
-    pub(super) fn show(&mut self, context: &egui::Context, login: &mut Login) {
+    pub(super) fn show(
+        &mut self,
+        context: &egui::Context,
+        login: &Login,
+        startup: &mut io::Result<Startup>,
+    ) {
         if matches!(self.page, Page::Closed) {
             return;
         }
@@ -47,14 +56,21 @@ impl Panel {
             .show(context, |ui| {
                 ui.set_width(420.0);
                 ui.visuals_mut().widgets.noninteractive.bg_stroke.color = theme::BORDER;
-                match &mut self.page {
-                    Page::Overview => overview(ui, login.password_required(), &self.rustdesk),
-                    Page::RustDesk => self.rustdesk.show(ui),
-                    Page::Change(form) => form.show(ui, login),
-                    Page::Toggle(form) => form.show(ui, login),
-                    Page::Saved => saved(ui),
-                    Page::Closed => None,
-                }
+                let max_height = (context.content_rect().height() - 64.0).max(0.0);
+                egui::ScrollArea::vertical()
+                    .id_salt(std::mem::discriminant(&self.page))
+                    .max_height(max_height)
+                    .min_scrolled_height(max_height)
+                    .show(ui, |ui| match &mut self.page {
+                        Page::Overview => {
+                            overview(ui, &self.rustdesk, startup, &mut self.startup_error)
+                        }
+                        Page::RustDesk => self.rustdesk.show(ui),
+                        Page::Change(form) => form.show(ui, login),
+                        Page::Saved => saved(ui),
+                        Page::Closed => None,
+                    })
+                    .inner
             });
         if modal.should_close() {
             self.page = Page::Closed;
@@ -77,10 +93,19 @@ fn description(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).color(theme::MUTED));
 }
 
-fn overview(ui: &mut egui::Ui, required: bool, rustdesk: &RustDesk) -> Option<Page> {
+fn overview(
+    ui: &mut egui::Ui,
+    rustdesk: &RustDesk,
+    startup: &mut io::Result<Startup>,
+    startup_error: &mut Option<String>,
+) -> Option<Page> {
     dialog_title(ui, "设置");
-    ui.add_space(8.0);
-    let login = login_row(ui, required);
+    ui.add_space(4.0);
+    startup_row(ui, startup, startup_error);
+    ui.separator();
+    let login = setting_row(ui, "管理员密码", "每次启动仅验证一次", |ui| {
+        ui.button("修改密码").clicked().then(|| Page::Change(PasswordForm::default()))
+    });
     ui.separator();
     let rustdesk = setting_row(ui, "RustDesk 局域网直连", rustdesk.status(), |ui| {
         ui.button("配置直连").clicked().then_some(Page::RustDesk)
@@ -89,21 +114,27 @@ fn overview(ui: &mut egui::Ui, required: bool, rustdesk: &RustDesk) -> Option<Pa
     login.or(rustdesk).or(close)
 }
 
-fn login_row(ui: &mut egui::Ui, required: bool) -> Option<Page> {
-    let (status, toggle) = if required {
-        ("启动时需要密码", "关闭密码登录")
-    } else {
-        ("启动时无需密码", "开启密码登录")
-    };
-    setting_row(ui, "密码登录", status, |ui| {
-        let toggle = ui.button(toggle).clicked();
-        let change = ui.button("修改密码").clicked();
-        if toggle {
-            Some(Page::Toggle(LoginSwitch { required: !required, ..Default::default() }))
-        } else {
-            change.then(|| Page::Change(PasswordForm::default()))
+fn startup_row(ui: &mut egui::Ui, startup: &mut io::Result<Startup>, error: &mut Option<String>) {
+    let startup = match startup {
+        Ok(startup) => startup,
+        Err(err) => {
+            theme::notice(ui, &format!("无法读取启动页面：{err}"));
+            return;
         }
-    })
+    };
+    let selected = startup.page();
+    setting_row(ui, "启动页面", "下次启动时生效", |ui| {
+        for (page, label) in
+            [(startup::Page::Admin, "管理员页"), (startup::Page::Classroom, "上课页")]
+        {
+            if ui.selectable_label(page == selected, label).clicked() && page != selected {
+                *error = startup.set(page).err().map(|err| format!("无法保存启动页面：{err}"));
+            }
+        }
+    });
+    if let Some(error) = error {
+        theme::notice(ui, error);
+    }
 }
 
 fn setting_row<R>(
@@ -113,7 +144,7 @@ fn setting_row<R>(
     buttons: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
     ui.allocate_ui_with_layout(
-        egui::vec2(ui.available_width(), 50.0),
+        egui::vec2(ui.available_width(), 44.0),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
             ui.vertical(|ui| {
@@ -134,44 +165,6 @@ fn saved(ui: &mut egui::Ui) -> Option<Page> {
             .clicked()
             .then_some(Page::Overview)
     })
-}
-
-#[derive(Default)]
-struct LoginSwitch {
-    required: bool,
-    password: Zeroizing<String>,
-    error: Option<String>,
-}
-
-impl LoginSwitch {
-    fn show(&mut self, ui: &mut egui::Ui, login: &mut Login) -> Option<Page> {
-        let (title, detail, action) = if self.required {
-            ("开启密码登录", "下次打开应用时，需要验证当前密码。", "确认开启")
-        } else {
-            ("关闭密码登录", "仅在自己的可信设备上关闭。原密码会保留。", "确认关闭")
-        };
-        heading(ui, title, detail);
-        ui.add_space(12.0);
-        let input = theme::field(ui, "当前密码", "输入当前密码", &mut self.password, true);
-        if let Some(error) = &self.error {
-            theme::notice(ui, error);
-        }
-        let (submit, cancel) = actions(ui, action, "取消");
-        if cancel {
-            return Some(Page::Overview);
-        }
-        let enter = input.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-        if submit || enter {
-            match login.set_password_required(self.required, &self.password) {
-                Ok(()) => return Some(Page::Overview),
-                Err(error) => {
-                    self.error = Some(error.to_string());
-                    ui.ctx().request_repaint();
-                }
-            }
-        }
-        None
-    }
 }
 
 #[derive(Default)]

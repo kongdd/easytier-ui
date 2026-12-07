@@ -1,6 +1,6 @@
 use super::theme;
 use easytier_ui::login::Login;
-use eframe::egui::{self, RichText};
+use eframe::egui;
 use std::io;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -17,17 +17,17 @@ impl Form {
         egui::CentralPanel::default()
             .frame(theme::page())
             .show(context, |ui| {
-                ui.add_space(24.0);
-                ui.vertical_centered(|ui| {
-                    let width = ui.available_width().min(420.0);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(width, 0.0),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| theme::card().show(ui, |ui| self.fields(ui, login)).inner,
-                    )
+                egui::ScrollArea::vertical()
+                    .show(ui, |ui| {
+                        ui.add_space(16.0);
+                        theme::centered(ui, 420.0, |ui| {
+                            theme::card()
+                                .inner_margin(24)
+                                .show(ui, |ui| self.fields(ui, login))
+                                .inner
+                        })
+                    })
                     .inner
-                })
-                .inner
             })
             .inner
     }
@@ -41,16 +41,18 @@ impl Form {
             }
         };
         let setup = login.needs_setup();
-        let heading = if setup { "设置本机登录密码" } else { "登录 EasyTier UI" };
-        ui.label(RichText::new(heading).size(24.0).strong());
-        theme::hint(ui, "仅用于此设备上的桌面端，与组网密码无关。");
+        let heading = if setup { "设置管理员密码" } else { "管理员登录" };
+        theme::title(ui, heading);
+        theme::hint(ui, "管理组网与设置。请使用本机密码，而非课程密码。");
+        ui.add_space(9.0);
         let mut input = theme::field(ui, "登录密码", "输入密码", &mut self.password, true);
         if setup {
             input = theme::field(ui, "确认密码", "再输入一次", &mut self.confirmation, true);
         }
         let action = if setup { "设置并登录" } else { "登录" };
         let enter = input.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-        if ui.add(theme::primary(action)).clicked() || enter {
+        ui.add_space(6.0);
+        if ui.add_sized([ui.available_width(), 40.0], theme::primary(action)).clicked() || enter {
             match login.authenticate(&self.password, &self.confirmation) {
                 Ok(()) => return true,
                 Err(err) => {

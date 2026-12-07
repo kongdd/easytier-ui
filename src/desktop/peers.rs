@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 const REMOTE_COLUMN: usize = 2;
 const LOG_COLUMN: usize = 5;
 const MIN_SPACING: f32 = 4.0;
+const ROW_HEIGHT: f32 = 28.0;
 // Label, minimum width, and maximum extra width for longer values.
 const COLUMNS: [(&str, f32, f32); 12] = [
     ("虚拟 IPv4", 124.0, 0.0),
@@ -14,12 +15,12 @@ const COLUMNS: [(&str, f32, f32); 12] = [
     ("路由", 48.0, 0.0),
     ("协议", 34.0, 0.0),
     ("Log", 40.0, 0.0),
-    ("延迟", 48.0, 0.0),
+    ("延迟", 56.0, 0.0),
     ("累计发送", 68.0, 0.0),
     ("累计接收", 68.0, 0.0),
     ("丢包", 38.0, 0.0),
     ("NAT 类型", 88.0, 16.0),
-    ("版本", 110.0, 64.0),
+    ("版本", 102.0, 64.0),
 ];
 
 fn column_layout(available: f32) -> ([f32; COLUMNS.len()], f32) {
@@ -34,11 +35,28 @@ fn column_layout(available: f32) -> ([f32; COLUMNS.len()], f32) {
 }
 
 pub fn summary(ui: &mut egui::Ui, network: &str, local: Option<&Peer>, hostname: &str) {
-    theme::card().show(ui, |ui| {
-        ui.columns_const(|[network_col, node_col, ip_col]| {
-            theme::caption(network_col, "组网名称", network);
-            theme::caption(node_col, "本机名称", shown(local.map_or(hostname, |p| &p.hostname)));
-            theme::caption(ip_col, "虚拟 IPv4", shown(local.map_or("", |p| &p.cidr)));
+    let fields = [
+        ("组网名称", network, theme::INK),
+        ("本机名称", shown(local.map_or(hostname, |p| &p.hostname)), theme::INK),
+        ("虚拟 IPv4", shown(local.map_or("", |p| &p.cidr)), theme::BLUE),
+    ];
+    theme::card().inner_margin(egui::Margin::symmetric(14, 9)).show(ui, |ui| {
+        let gap = 24.0;
+        ui.spacing_mut().item_spacing = egui::vec2(gap, 3.0);
+        ui.columns_const::<3, _>(|columns| {
+            for (i, (col, (label, value, color))) in columns.iter_mut().zip(fields).enumerate() {
+                theme::hint(col, label);
+                let value = RichText::new(value).color(color);
+                col.add(egui::Label::new(value).truncate());
+                if i > 0 {
+                    let rect = col.min_rect();
+                    col.painter().vline(
+                        rect.left() - gap / 2.0,
+                        rect.y_range(),
+                        egui::Stroke::new(1.0_f32, theme::BORDER),
+                    );
+                }
+            }
         });
     });
 }
@@ -92,19 +110,21 @@ pub fn table(
     logs: &BTreeMap<u32, &PunchFailure>,
 ) -> Option<RemoteAction> {
     theme::card()
+        .inner_margin(egui::Margin::symmetric(14, 12))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.heading("组网节点");
+                ui.label(RichText::new("组网节点").size(16.0).strong());
                 if let Some(view) = view {
                     let count = view.visible_peers().count();
-                    ui.label(RichText::new(format!("{count} 个可见节点")).color(theme::MUTED));
+                    ui.label(
+                        RichText::new(format!("{count} 个可见节点")).size(11.0).color(theme::MUTED),
+                    );
                 }
                 if let Some(hint) = hint {
                     ui.add(egui::Label::new(RichText::new(hint).small()).truncate());
                 }
             });
-            ui.add_space(6.0);
-            egui::ScrollArea::both()
+            egui::ScrollArea::horizontal()
                 .auto_shrink([false, true])
                 .show(ui, |ui| grid(ui, view, remote_enabled, logs))
                 .inner
@@ -120,11 +140,11 @@ fn grid(
 ) -> Option<RemoteAction> {
     let (widths, spacing) = column_layout(ui.available_width());
     egui::Grid::new("nodes")
-        .spacing([spacing, 6.0])
+        .spacing([spacing, 4.0])
         // Every cell is sized explicitly, so the default minimum would only widen short columns.
         .min_col_width(0.0)
         .with_row_color(|row, _| match row {
-            0 => Some(theme::BORDER),
+            0 => Some(theme::TABLE_HEADER),
             _ if row % 2 == 1 => Some(theme::SURFACE),
             _ => None,
         })
@@ -193,7 +213,8 @@ fn row(
         {
             log_cell(ui, width, peer, failure);
         } else {
-            cell(ui, value, width, header);
+            let left_aligned = index < REMOTE_COLUMN || index >= COLUMNS.len() - 2;
+            cell(ui, value, width, header, left_aligned);
         }
     }
     ui.end_row();
@@ -201,13 +222,13 @@ fn row(
 }
 
 fn log_cell(ui: &mut egui::Ui, width: f32, peer: &Peer, failure: Option<&PunchFailure>) {
-    let size = [width, 30.0];
+    let size = [width, ROW_HEIGHT];
     let failure = failure.filter(|failure| failure.count() > 0);
     let (label, color) = match (failure, peer.is_relay()) {
         (Some(_), _) => ("error", Color32::from_rgb(185, 28, 28)),
-        (None, true) => ("warn", Color32::from_rgb(146, 87, 0)),
+        (None, true) => ("warn", theme::WARNING),
         (None, false) => {
-            let text = RichText::new("ok").color(Color32::from_rgb(21, 115, 63));
+            let text = RichText::new("ok").color(theme::SUCCESS);
             ui.add_sized(size, egui::Label::new(text));
             return;
         }
@@ -259,15 +280,20 @@ fn remote_cell(
     targets: Option<Targets>,
 ) -> Option<RemoteAction> {
     let Some(targets) = targets else {
-        cell(ui, value, width, header);
+        cell(ui, value, width, header, false);
         return None;
     };
 
-    let layout = egui::Layout::left_to_right(egui::Align::Center);
-    ui.scope_builder(egui::UiBuilder::new().id_salt(targets).layout(layout), |ui| {
-        ui.set_min_size(egui::vec2(width, 30.0));
-        ui.spacing_mut().button_padding.x = 6.0;
-        ui.menu_button("远程", |ui| remote_menu(ui, targets)).inner.flatten()
+    let size = egui::vec2(width, ROW_HEIGHT);
+    let layout = egui::Layout::top_down(egui::Align::Center).with_main_justify(true);
+    ui.allocate_ui_with_layout(size, layout, |ui| {
+        ui.set_min_size(size);
+        ui.spacing_mut().interact_size.y = 22.0;
+        ui.spacing_mut().button_padding = egui::vec2(6.0, 3.0);
+        ui.push_id(targets, |ui| {
+            ui.menu_button("远程", |ui| remote_menu(ui, targets)).inner.flatten()
+        })
+        .inner
     })
     .inner
 }
@@ -286,16 +312,27 @@ fn remote_menu(ui: &mut egui::Ui, targets: Targets) -> Option<RemoteAction> {
     None
 }
 
-fn cell(ui: &mut egui::Ui, value: &str, width: f32, header: bool) {
+fn cell(ui: &mut egui::Ui, value: &str, width: f32, header: bool, left_aligned: bool) {
     let value = shown(value);
-    let mut text = RichText::new(value);
-    if header {
-        text = text.strong().color(theme::MUTED);
+    let text = RichText::new(value);
+    let text = if header {
+        text.size(12.0).color(theme::MUTED)
     } else if value == "—" {
-        text = text.color(Color32::GRAY);
+        text.color(Color32::GRAY)
+    } else {
+        text
+    };
+    let label = egui::Label::new(text).truncate().halign(egui::Align::Min);
+    let size = egui::vec2(width, ROW_HEIGHT);
+    if left_aligned {
+        let layout = egui::Layout::left_to_right(egui::Align::Center);
+        ui.allocate_ui_with_layout(size, layout, |ui| {
+            ui.set_min_size(size);
+            ui.add(label);
+        });
+    } else {
+        ui.add_sized(size, label);
     }
-    ui.add_sized([width, 30.0], egui::Label::new(text).truncate().halign(egui::Align::Min))
-        .on_hover_text(value);
 }
 
 fn shown(value: &str) -> &str {

@@ -1,3 +1,4 @@
+mod classroom;
 mod invitations;
 mod peers;
 mod settings;
@@ -13,6 +14,7 @@ use easytier_ui::{
     login::Login,
     profile::{Draft, ProfileInfo, default_profile, system_hostname},
     remote,
+    startup::{self, Startup},
 };
 use eframe::egui::{self, RichText};
 use std::{
@@ -20,6 +22,10 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+
+const MIN_WINDOW_WIDTH: f32 = 560.0;
+const SETUP_HEIGHT: f32 = 430.0;
+const MIN_DASHBOARD_HEIGHT: f32 = 220.0;
 
 struct App {
     connection: Connection,
@@ -29,6 +35,7 @@ struct App {
     system_hostname: String,
     error: Option<String>,
     invitations: invitations::Panel,
+    fitted_height: Option<f32>,
 }
 
 impl App {
@@ -86,8 +93,9 @@ impl App {
             _ => ("正在读取节点", theme::WARNING),
         };
         ui.horizontal(|ui| {
-            ui.spacing_mut().interact_size.y = 28.0;
-            ui.label(RichText::new(format!("● {label}")).color(accent));
+            ui.spacing_mut().interact_size.y = 26.0;
+            ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
+            theme::status(ui, label, accent);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 settings.button(ui);
                 self.connection_controls(ui, status);
@@ -98,7 +106,7 @@ impl App {
     fn connection_controls(&mut self, ui: &mut egui::Ui, status: Status) {
         if status == Status::Stopped {
             let ready = self.selected.is_some() && self.connection.missing_component().is_none();
-            if ui.add_enabled(ready, egui::Button::new("连接")).clicked() {
+            if ui.add_enabled(ready, theme::primary("连接")).clicked() {
                 self.error = self.connect().err().map(|err| err.to_string());
             }
             return;
@@ -215,7 +223,7 @@ impl App {
         let local = view.and_then(|view| view.local());
         let network = self.selected.as_ref().map_or("—", |(_, profile)| profile.network());
         peers::summary(ui, network, local, &self.draft.hostname);
-        ui.add_space(14.0);
+        ui.add_space(5.0);
         if let Some(ip) = self.connection.persistent_local_ipv4_conflict() {
             theme::notice(ui, &format!("本机地址 {ip} 持续冲突，请检查组网地址配置。"));
             ui.add_space(8.0);
@@ -279,22 +287,57 @@ impl App {
         }
         let show_setup =
             self.bundled_profile.is_none() && self.connection.status() == Status::Stopped;
-        let mut frame = theme::page();
-        if !show_setup {
-            frame.inner_margin.top = 8;
-        }
-        egui::CentralPanel::default().frame(frame).show(context, |ui| {
-            if show_setup {
-                self.connection_page(ui, settings);
-            } else {
+        let frame = if show_setup { theme::page() } else { theme::dashboard_page() };
+        let content_height = egui::CentralPanel::default()
+            .frame(frame)
+            .show(context, |ui| {
+                if show_setup {
+                    self.connection_page(ui, settings);
+                    return None;
+                }
                 self.header(ui, settings);
-                ui.add_space(6.0);
-                self.dashboard(ui);
-            }
-        });
+                ui.add_space(3.0);
+                let top = ui.next_widget_position().y - context.content_rect().top();
+                let panel = egui::ScrollArea::vertical().show(ui, |ui| self.dashboard(ui));
+                Some(top + panel.content_size.y + f32::from(frame.inner_margin.bottom))
+            })
+            .inner;
+        fit_window(context, &mut self.fitted_height, content_height);
         if let Some(delay) = connection_poll_delay(self.connection.status()) {
             context.request_repaint_after(delay);
         }
+    }
+}
+
+fn fit_window(context: &egui::Context, previous: &mut Option<f32>, content_height: Option<f32>) {
+    let (fixed, monitor) = context.input(|input| {
+        let viewport = input.viewport();
+        let fixed = [viewport.fullscreen, viewport.maximized, viewport.minimized];
+        (fixed.contains(&Some(true)), viewport.monitor_size)
+    });
+    if fixed {
+        return;
+    }
+
+    let limit = monitor.map_or(SETUP_HEIGHT, |size| size.y * 0.8).max(MIN_DASHBOARD_HEIGHT);
+    let fitted = content_height.map(|height| height.ceil().clamp(MIN_DASHBOARD_HEIGHT, limit));
+    // A manual resize persists until the fitted content height changes.
+    if *previous == fitted {
+        return;
+    }
+    if previous.is_some() != fitted.is_some() {
+        let minimum = if fitted.is_some() { MIN_DASHBOARD_HEIGHT } else { SETUP_HEIGHT };
+        context.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
+            MIN_WINDOW_WIDTH,
+            minimum,
+        )));
+    }
+    *previous = fitted;
+
+    let size = context.content_rect().size();
+    let height = fitted.unwrap_or_else(|| size.y.max(SETUP_HEIGHT));
+    if (height - size.y).abs() >= 1.0 {
+        context.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(size.x, height)));
     }
 }
 
@@ -309,47 +352,121 @@ fn connection_poll_delay(status: Status) -> Option<Duration> {
     }
 }
 
+enum Page {
+    Classroom,
+    Locked(unlock::Form),
+    Admin,
+}
+
 struct Desktop {
     app: App,
+    classroom: classroom::Panel,
     login: io::Result<Login>,
-    unlock: Option<unlock::Form>,
+    admin_unlocked: bool,
+    startup: io::Result<Startup>,
+    page: Page,
     settings: settings::Panel,
-    profile: Option<PathBuf>,
+    startup_profile: Option<Option<PathBuf>>,
 }
 
 impl Desktop {
-    fn new(app: App, login: io::Result<Login>, profile: Option<PathBuf>) -> Self {
-        let mut desktop = Self {
-            app,
-            login,
-            unlock: Some(unlock::Form::default()),
-            settings: settings::Panel::default(),
-            profile,
+    fn new(
+        app: App,
+        login: io::Result<Login>,
+        profile: Option<PathBuf>,
+        classroom_config: PathBuf,
+        startup: io::Result<Startup>,
+    ) -> Self {
+        let page = if startup.as_ref().is_ok_and(|pref| pref.page() == startup::Page::Admin) {
+            Page::Locked(unlock::Form::default())
+        } else {
+            Page::Classroom
         };
-        if desktop.login.as_ref().is_ok_and(|login| !login.password_required()) {
-            desktop.enter();
+        Self {
+            app,
+            classroom: classroom::Panel::new(classroom_config),
+            login,
+            admin_unlocked: false,
+            startup,
+            page,
+            settings: settings::Panel::default(),
+            startup_profile: Some(profile),
         }
-        desktop
     }
 
     fn enter(&mut self) {
-        self.unlock = None;
-        let result = self.app.load_profile(self.profile.take()).and_then(|()| {
-            if self.app.bundled_profile.is_some() { self.app.connect() } else { Ok(()) }
-        });
+        self.page = Page::Admin;
+        let result = (|| {
+            if let Some(profile) = self.startup_profile.take() {
+                self.app.load_profile(profile)?;
+            }
+            if self.app.bundled_profile.is_some() {
+                self.app.connect()?;
+            }
+            Ok::<_, io::Error>(())
+        })();
         self.app.error = result.err().map(|err| err.to_string());
     }
 
-    fn show(&mut self, context: &egui::Context) {
-        if let Some(unlock) = &mut self.unlock {
-            if unlock.show(context, &mut self.login) {
+    fn menu(&mut self, context: &egui::Context) {
+        let classroom = matches!(self.page, Page::Classroom);
+        let frame = egui::Frame::new()
+            .fill(egui::Color32::WHITE)
+            .inner_margin(egui::Margin::symmetric(20, 6));
+        let (class_clicked, admin_clicked) = egui::TopBottomPanel::top("sections")
+            .frame(frame)
+            .show_separator_line(false)
+            .show(context, |ui| {
+                ui.horizontal(|ui| {
+                    theme::wordmark(ui);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let admin = ui
+                            .add_enabled(!self.classroom.active(), theme::tab("管理员", !classroom))
+                            .on_disabled_hover_text("请先退出课堂");
+                        let class = ui.add(theme::tab("上课", classroom));
+                        (class.clicked(), admin.clicked())
+                    })
+                    .inner
+                })
+                .inner
+            })
+            .inner;
+        if class_clicked && !classroom {
+            self.app.connection.disconnect();
+            self.app.invitations = invitations::Panel::default();
+            self.settings = settings::Panel::default();
+            self.page = Page::Classroom;
+        } else if admin_clicked && classroom {
+            self.classroom.clear_token();
+            if self.admin_unlocked {
                 self.enter();
-                context.request_repaint();
+            } else {
+                self.page = Page::Locked(unlock::Form::default());
             }
-        } else if let Ok(login) = &mut self.login {
-            self.app.show(context, &mut self.settings);
-            self.settings.show(context, login);
-            self.app.show_invites(context);
+        }
+    }
+
+    fn show(&mut self, context: &egui::Context) {
+        self.menu(context);
+        match &mut self.page {
+            Page::Classroom => {
+                fit_window(context, &mut self.app.fitted_height, None);
+                self.classroom.show(context, &mut self.app.connection);
+            }
+            Page::Locked(unlock) => {
+                if unlock.show(context, &mut self.login) {
+                    self.admin_unlocked = true;
+                    self.enter();
+                    context.request_repaint();
+                }
+            }
+            Page::Admin => {
+                self.app.show(context, &mut self.settings);
+                if let Ok(login) = &self.login {
+                    self.settings.show(context, login, &mut self.startup);
+                }
+                self.app.show_invites(context);
+            }
         }
     }
 }
@@ -375,13 +492,15 @@ fn profile_argument() -> io::Result<Option<PathBuf>> {
     }
 }
 
+fn bundle_resources(executable: &Path) -> Option<PathBuf> {
+    let contents =
+        executable.parent().filter(|dir| dir.ends_with("Contents/MacOS")).and_then(Path::parent)?;
+    Some(contents.join("Resources"))
+}
+
 fn bundled_profile(executable: &Path) -> io::Result<Option<PathBuf>> {
-    let Some(contents) =
-        executable.parent().filter(|dir| dir.ends_with("Contents/MacOS")).and_then(Path::parent)
-    else {
-        return Ok(None);
-    };
-    let profile = contents.join("Resources/network.toml");
+    let Some(resources) = bundle_resources(executable) else { return Ok(None) };
+    let profile = resources.join("network.toml");
     match fs::metadata(&profile) {
         Ok(_) => Ok(Some(profile)),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -393,15 +512,28 @@ fn viewport() -> io::Result<egui::ViewportBuilder> {
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../assets/icon.png"))
         .map_err(io::Error::other)?;
     Ok(egui::ViewportBuilder::default()
-        .with_inner_size([1030.0, 560.0])
-        .with_min_inner_size([560.0, 430.0])
+        .with_inner_size([960.0, 490.0])
+        .with_min_inner_size([MIN_WINDOW_WIDTH, SETUP_HEIGHT])
         .with_icon(icon))
+}
+
+fn local_data_file(name: &str) -> io::Result<PathBuf> {
+    #[cfg(windows)]
+    let dir = env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    #[cfg(target_os = "macos")]
+    let dir = env::home_dir().map(|home| home.join("Library/Application Support"));
+    dir.filter(|path| path.is_absolute())
+        .map(|dir| dir.join("org.course-assistant.easytier-ui").join(name))
+        .ok_or_else(|| io::Error::other("无法定位本机设置目录"))
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let profile = profile_argument()?;
     let mut core = env::current_exe()?;
     let bundled_profile = if profile.is_none() { bundled_profile(&core)? } else { None };
+    let config = easytier_ui::classroom::api::CONFIG_FILE;
+    let classroom_config =
+        bundle_resources(&core).map_or_else(|| core.with_file_name(config), |dir| dir.join(config));
     core.set_file_name(format!("easytier-core{}", env::consts::EXE_SUFFIX));
     let system_hostname = system_hostname();
     let options = eframe::NativeOptions { viewport: viewport()?, ..Default::default() };
@@ -419,8 +551,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 system_hostname,
                 error: None,
                 invitations: invitations::Panel::default(),
+                fitted_height: None,
             };
-            Ok(Box::new(Desktop::new(app, Login::local(), profile)))
+            let login = local_data_file("login").and_then(Login::open);
+            let startup = local_data_file("startup").and_then(Startup::open);
+            Ok(Box::new(Desktop::new(app, login, profile, classroom_config, startup)))
         }),
     )
     .map_err(|err| io::Error::other(err.to_string()))?;

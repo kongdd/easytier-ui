@@ -17,6 +17,8 @@ fn offers_only_the_action_that_matches_the_detected_state() {
 
 #[test]
 fn summarizes_status_for_the_settings_overview() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut startup = super::super::Startup::open(dir.path().join("startup"));
     for (result, status) in [
         (None, CHECKING),
         (Some(Ok(true)), "当前状态：已开启"),
@@ -26,7 +28,7 @@ fn summarizes_status_for_the_settings_overview() {
         let rustdesk = RustDesk { result, ..Default::default() };
         let output = egui::Context::default().run(egui::RawInput::default(), |context| {
             egui::CentralPanel::default().show(context, |ui| {
-                super::super::overview(ui, false, &rustdesk);
+                super::super::overview(ui, &rustdesk, &mut startup, &mut None);
             });
         });
         assert!(has_label(&output, status));

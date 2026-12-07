@@ -4,12 +4,15 @@ use std::path::Path;
 pub const SUCCESS: Color32 = Color32::from_rgb(21, 115, 63);
 pub const WARNING: Color32 = Color32::from_rgb(146, 87, 0);
 pub const MUTED: Color32 = Color32::from_rgb(77, 96, 122);
-pub const SURFACE: Color32 = Color32::from_rgb(246, 248, 252);
-pub const BORDER: Color32 = Color32::from_rgb(218, 226, 239);
-const INK: Color32 = Color32::from_rgb(22, 38, 65);
-const BLUE: Color32 = Color32::from_rgb(35, 83, 183);
-const INPUT_FILL: Color32 = Color32::from_rgb(237, 244, 254);
-const INPUT_BORDER: Color32 = Color32::from_rgb(118, 137, 163);
+pub const SURFACE: Color32 = Color32::from_rgb(247, 249, 252);
+pub const BORDER: Color32 = Color32::from_rgb(224, 230, 239);
+pub const TABLE_HEADER: Color32 = Color32::from_rgb(237, 242, 249);
+pub const INK: Color32 = Color32::from_rgb(23, 34, 54);
+pub const BLUE: Color32 = Color32::from_rgb(35, 83, 183);
+const INPUT_FILL: Color32 = Color32::from_rgb(248, 250, 253);
+const INPUT_BORDER: Color32 = Color32::from_rgb(209, 219, 232);
+pub const NAVY: Color32 = Color32::from_rgb(22, 38, 70);
+pub const MINT: Color32 = Color32::from_rgb(180, 247, 232);
 
 pub fn install(context: &egui::Context) {
     let mut style = egui::Style { visuals: egui::Visuals::light(), ..Default::default() };
@@ -19,9 +22,16 @@ pub fn install(context: &egui::Context) {
     style.spacing.item_spacing = egui::vec2(10.0, 7.0);
     style.spacing.button_padding = egui::vec2(13.0, 6.0);
     style.spacing.interact_size.y = 32.0;
-    for widget in [&mut style.visuals.widgets.inactive, &mut style.visuals.widgets.hovered] {
-        widget.corner_radius = 7.into();
-        widget.bg_stroke = Stroke::new(1.0_f32, BORDER);
+    let widgets = &mut style.visuals.widgets;
+    for (widget, fill, border) in [
+        (&mut widgets.inactive, Color32::WHITE, BORDER),
+        (&mut widgets.hovered, INPUT_FILL, Color32::from_rgb(171, 192, 225)),
+        (&mut widgets.active, Color32::from_rgb(216, 230, 255), BLUE),
+    ] {
+        widget.corner_radius = 6.into();
+        widget.weak_bg_fill = fill;
+        widget.bg_stroke = Stroke::new(1.0_f32, border);
+        widget.expansion = 0.0;
     }
     context.set_theme(egui::Theme::Light);
     context.set_style_of(egui::Theme::Light, style);
@@ -32,12 +42,70 @@ pub fn page() -> Frame {
     Frame::new().fill(SURFACE).inner_margin(20)
 }
 
+pub fn dashboard_page() -> Frame {
+    page().inner_margin(egui::Margin { top: 8, ..egui::Margin::same(12) })
+}
+
 pub fn card() -> Frame {
     Frame::new()
         .fill(Color32::WHITE)
         .corner_radius(12)
         .stroke(Stroke::new(1.0_f32, BORDER))
         .inner_margin(18)
+}
+
+pub fn centered<R>(ui: &mut egui::Ui, width: f32, contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.vertical_centered(|ui| {
+        let width = width.min(ui.available_width());
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, 0.0),
+            egui::Layout::top_down(egui::Align::Min),
+            contents,
+        )
+        .inner
+    })
+    .inner
+}
+
+pub fn title(ui: &mut egui::Ui, title: &str) {
+    ui.label(RichText::new(title).size(26.0).strong().color(INK));
+}
+
+pub fn tab(label: &str, selected: bool) -> egui::Button<'_> {
+    let text = RichText::new(label).size(14.0).color(if selected { BLUE } else { MUTED });
+    let text = if selected { text.strong() } else { text };
+    egui::Button::new(text).frame(selected).selected(selected).min_size(egui::vec2(66.0, 30.0))
+}
+
+pub fn wordmark(ui: &mut egui::Ui) {
+    let (_, rect) = ui.allocate_space(egui::vec2(28.0, 28.0));
+    ui.painter().rect_filled(rect, 7, NAVY);
+    network_mark(ui.painter(), rect.center(), 9.0, MINT);
+    ui.label(RichText::new("EasyTier").size(16.0).strong().color(INK));
+}
+
+pub fn network_mark(painter: &egui::Painter, center: egui::Pos2, radius: f32, color: Color32) {
+    let points = [0.0_f32, 1.0, 2.0, 3.0, 4.0, 5.0].map(|step| {
+        let angle = (step - 1.5) * std::f32::consts::TAU / 6.0;
+        center + radius * egui::vec2(angle.cos(), angle.sin())
+    });
+    let link = Stroke::new(1.0_f32, color.gamma_multiply(0.55));
+    painter.add(egui::Shape::closed_line(points.to_vec(), link));
+    for point in points {
+        painter.line_segment([center, point], link);
+        painter.circle_filled(point, radius * 0.14, color);
+    }
+    painter.circle_filled(center, radius * 0.18, color);
+}
+
+pub fn status(ui: &mut egui::Ui, label: &str, accent: Color32) {
+    Frame::new()
+        .fill(Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 16))
+        .corner_radius(12)
+        .inner_margin(egui::Margin::symmetric(8, 3))
+        .show(ui, |ui| {
+            ui.label(RichText::new(format!("● {label}")).size(12.0).color(accent));
+        });
 }
 
 pub fn offline_badge(ui: &mut egui::Ui) {

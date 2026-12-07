@@ -6,6 +6,7 @@ DefaultDirName={autopf}\EasyTier UI
 ArchitecturesAllowed=x64os
 ArchitecturesInstallIn64BitMode=x64os
 PrivilegesRequired=admin
+OutputDir=..\dist
 OutputBaseFilename=EasyTier-UI-Setup-x64
 
 [Files]

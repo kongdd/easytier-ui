@@ -1,11 +1,12 @@
 #!/bin/sh
 set -eu
 
-if [ "$#" -ne 3 ]; then
-    printf 'Usage: %s INPUT.app rustdesk-1.5.4-aarch64.dmg OUTPUT.pkg\n' "$0" >&2
+if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
+    printf 'Usage: %s INPUT.app rustdesk-1.5.4-aarch64.dmg [OUTPUT.pkg]\n' "$0" >&2
     exit 2
 fi
-app=$1 dmg=$2 pkg=$3
+script_dir=$(dirname "$0")
+app=$1 dmg=$2 pkg=${3:-"$script_dir/../dist/EasyTier-UI-Setup-arm64.pkg"}
 case "$pkg" in *.pkg) ;; *) exit 2 ;; esac
 if [ -e "$pkg" ] || [ -L "$pkg" ]; then
     printf 'Destination already exists: %s\n' "$pkg" >&2
@@ -22,7 +23,9 @@ for name in easytier-ui easytier-core easytier-cli; do
     /usr/bin/lipo -verify_arch arm64 "$app/Contents/MacOS/$name"
 done
 
-stage=$(mktemp -d "$(dirname "$pkg")/.easytier-installer.XXXXXX")
+output_dir=$(dirname "$pkg")
+mkdir -p "$output_dir"
+stage=$(mktemp -d "$output_dir/.easytier-installer.XXXXXX")
 mount="$stage/image"
 scripts="$stage/scripts"
 attached=false
@@ -40,7 +43,7 @@ attached=true
 /usr/bin/ditto "$mount/RustDesk.app" "$scripts/RustDesk.app"
 /usr/bin/hdiutil detach "$mount" -quiet
 attached=false
-/usr/bin/install -m 755 "$(dirname "$0")/macos/preinstall" "$scripts/preinstall"
+/usr/bin/install -m 755 "$script_dir/macos/preinstall" "$scripts/preinstall"
 version=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")
 
 set -- --component "$app" --install-location /Applications --scripts "$scripts" --version "$version"

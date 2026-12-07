@@ -8,7 +8,6 @@ fn setup_requires_four_characters_and_matching_confirmation() {
     let path = dir.path().join("login");
     let mut login = Login::open(path.clone()).unwrap();
     assert!(login.needs_setup());
-    assert!(login.password_required());
     for (password, confirmation) in
         [("", ""), ("123", "123"), ("三字符", "三字符"), ("1234", "1235")]
     {
@@ -119,43 +118,24 @@ fn password_change_replaces_the_record_and_invalidates_already_open_logins() {
 }
 
 #[test]
-fn password_login_can_be_disabled_and_reenabled_without_discarding_the_password() {
+fn legacy_optional_record_still_verifies_the_existing_password() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("login");
     let mut login = Login::open(path.clone()).unwrap();
     login.authenticate(PASSWORD, PASSWORD).unwrap();
-    let original = fs::read(&path).unwrap();
+    let mut record = fs::read(&path).unwrap();
+    record[..SALT.start].copy_from_slice(OPTIONAL);
+    fs::write(&path, record).unwrap();
 
+    let mut login = Login::open(path.clone()).unwrap();
+    assert!(!login.needs_setup());
     assert_eq!(
-        login.set_password_required(false, "wrong").unwrap_err().kind(),
+        login.authenticate("wrong", "").unwrap_err().kind(),
         io::ErrorKind::PermissionDenied
     );
-    assert!(login.password_required());
-    assert_eq!(fs::read(&path).unwrap(), original);
-
-    login.set_password_required(false, PASSWORD).unwrap();
-    assert!(!login.password_required());
-    let mut reopened = Login::open(path.clone()).unwrap();
-    assert!(!reopened.password_required());
-    assert!(Login::open(dir.path().join("other")).unwrap().password_required());
-
-    reopened.set_password_required(true, PASSWORD).unwrap();
-    assert!(Login::open(path.clone()).unwrap().password_required());
-    assert_eq!(fs::read(&path).unwrap(), original);
-}
-
-#[test]
-fn changing_the_password_does_not_reenable_password_login() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("login");
-    let mut login = Login::open(path.clone()).unwrap();
-    login.authenticate(PASSWORD, PASSWORD).unwrap();
-    login.set_password_required(false, PASSWORD).unwrap();
+    login.authenticate(PASSWORD, "").unwrap();
     login.change_password(PASSWORD, "1234", "1234").unwrap();
-
-    let mut reopened = Login::open(path).unwrap();
-    assert!(!reopened.password_required());
-    reopened.set_password_required(true, "1234").unwrap();
+    assert!(fs::read(&path).unwrap().starts_with(REQUIRED));
 }
 
 #[test]

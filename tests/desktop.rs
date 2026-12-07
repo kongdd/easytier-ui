@@ -12,6 +12,39 @@ fn viewport_uses_the_bundled_app_icon() {
 }
 
 #[test]
+fn dashboard_fits_content_without_overriding_fullscreen_or_manual_resizes() {
+    use egui::{ViewportCommand, ViewportId};
+
+    let context = egui::Context::default();
+    let mut previous = None;
+    let mut fit = |height, content, fullscreen| {
+        let screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(920.0, height)));
+        let mut input = egui::RawInput { screen_rect, ..Default::default() };
+        let viewport = input.viewports.get_mut(&ViewportId::ROOT).unwrap();
+        viewport.monitor_size = Some(egui::vec2(1400.0, 900.0));
+        viewport.fullscreen = Some(fullscreen);
+        let mut output = context.run(input, |context| fit_window(context, &mut previous, content));
+        std::mem::take(&mut output.viewport_output.get_mut(&ViewportId::ROOT).unwrap().commands)
+    };
+    let sizes = |commands: Vec<ViewportCommand>| {
+        commands
+            .into_iter()
+            .filter_map(|command| match command {
+                ViewportCommand::InnerSize(size) => Some(size),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(sizes(fit(430.0, Some(310.0), false)), [egui::vec2(920.0, 310.0)]);
+    assert!(fit(500.0, Some(310.0), false).is_empty());
+    assert!(fit(900.0, Some(1300.0), true).is_empty());
+    assert_eq!(sizes(fit(500.0, Some(1300.0), false)), [egui::vec2(920.0, 720.0)]);
+    assert_eq!(sizes(fit(720.0, Some(180.0), false)), [egui::vec2(920.0, MIN_DASHBOARD_HEIGHT)]);
+    assert_eq!(sizes(fit(MIN_DASHBOARD_HEIGHT, None, false)), [egui::vec2(920.0, SETUP_HEIGHT)]);
+}
+
+#[test]
 fn connection_page_distinguishes_input_from_profile_details_and_keeps_connect_in_view() {
     let dir = tempfile::tempdir().unwrap();
     let profile = dir.path().join("network.toml");
@@ -24,6 +57,7 @@ fn connection_page_distinguishes_input_from_profile_details_and_keeps_connect_in
         system_hostname: "Mac".into(),
         error: Some("配置加载失败。\n".repeat(30)),
         invitations: invitations::Panel::default(),
+        fitted_height: None,
     };
 
     for selected in [false, true] {
@@ -63,7 +97,7 @@ fn connection_page_distinguishes_input_from_profile_details_and_keeps_connect_in
 #[cfg(target_os = "macos")]
 #[test]
 fn desktop_auto_connects_to_bundled_network_and_stays_on_dashboard() {
-    use std::{os::unix::fs::PermissionsExt, thread, time::Instant};
+    use std::{thread, time::Instant};
 
     let dir = tempfile::tempdir().unwrap();
     let contents = dir.path().join("EasyTier UI.app/Contents");
@@ -73,20 +107,19 @@ fn desktop_auto_connects_to_bundled_network_and_stays_on_dashboard() {
     fs::create_dir_all(&resources).unwrap();
     let profile = resources.join("network.toml");
     fs::write(&profile, "[network_identity]\nnetwork_name = 'bundled-network'\n").unwrap();
-    for (name, script) in [
-        (
-            "easytier-core",
-            "#!/bin/sh\nfor arg; do [ \"$arg\" != --check-config ] || exit 0; done\nexec sleep 30\n",
-        ),
-        ("easytier-cli", "#!/bin/sh\nprintf '[]'\n"),
-    ] {
-        let path = profile.with_file_name(name);
-        fs::write(&path, script).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
-    }
+    fake_core(&resources);
 
+    fs::write(
+        resources.join("peers.json"),
+        r#"[
+        {"hostname":"node-a","cidr":"10.0.0.1/24","cost":"Local"},
+        {"hostname":"node-b","cost":"p2p"},
+        {"hostname":"node-c","cost":"p2p"}
+    ]"#,
+    )
+    .unwrap();
     let mut desktop = desktop_with_record(&dir.path().join("login"), &profile);
-    desktop.profile = None;
+    desktop.startup_profile = Some(None);
     desktop.app.bundled_profile = bundled_profile(&executable).unwrap();
     let context = egui::Context::default();
     theme::install(&context);
@@ -102,16 +135,19 @@ fn desktop_auto_connects_to_bundled_network_and_stays_on_dashboard() {
         let output = render_desktop(&mut desktop, &context, vec![]);
         assert!(text_bounds(&output, "连接设置").is_none());
         assert!(text_bounds(&output, "组网节点").is_some());
-        if desktop.app.connection.status() == Status::Running {
+        if desktop.app.connection.snapshot().is_some() {
             break output;
         }
         assert!(Instant::now() < deadline, "{:?}", desktop.app.error);
         thread::sleep(Duration::from_millis(10));
     };
     assert!(text_bounds(&running, "bundled-network").is_some());
+    let fitted = desktop.app.fitted_height.unwrap();
+    let last_node_bottom = text_bounds(&running, "node-c").unwrap().0.bottom();
+    assert!((12.0..55.0).contains(&(fitted - last_node_bottom)), "fitted height: {fitted}");
     let summary_top = text_bounds(&running, "组网名称").unwrap().0.top();
-    assert!(summary_top < 76.0, "summary starts at {summary_top}");
-    assert!(text_bounds(&running, "EasyTier").is_none());
+    assert!(summary_top < 106.0, "summary starts at {summary_top}");
+    assert!(text_bounds(&running, "EasyTier").is_some());
     assert!(text_bounds(&running, "虚拟组网").is_none());
     let [refresh, disconnect, settings] =
         ["刷新节点", "断开", "设置"].map(|label| text_bounds(&running, label).unwrap().0);
@@ -132,7 +168,39 @@ fn desktop_auto_connects_to_bundled_network_and_stays_on_dashboard() {
 }
 
 #[test]
-fn desktop_requires_password_setup_then_login_before_loading_the_profile() {
+fn classroom_layout_keeps_navigation_and_join_action_visible_at_supported_sizes() {
+    let dir = tempfile::tempdir().unwrap();
+    for [width, height] in [[MIN_WINDOW_WIDTH, SETUP_HEIGHT], [960.0, 490.0]] {
+        let mut desktop =
+            desktop_with_record(&dir.path().join("login"), &dir.path().join("network.toml"));
+        let context = egui::Context::default();
+        theme::install(&context);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height));
+        let output = context
+            .run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |context| {
+                desktop.show(context)
+            });
+        let visible = |label: &str| {
+            let (rect, clip) =
+                text_bounds(&output, label).unwrap_or_else(|| panic!("missing {label}"));
+            assert!(
+                screen.contains_rect(rect) && clip.contains_rect(rect),
+                "clipped {label} at {width}×{height}: {rect:?}"
+            );
+            rect
+        };
+        assert!(visible("上课").right() < visible("管理员").left());
+        assert!(visible("课堂空间").right() < visible("加入课堂").left());
+        assert!(visible("加入课堂").right() < visible("学生").left());
+        assert!(visible("课程号").bottom() < visible("加入课程").top());
+        for label in ["课程密码", "姓名", "学号", "教师令牌"] {
+            assert!(text_bounds(&output, label).is_none());
+        }
+    }
+}
+
+#[test]
+fn desktop_unlocks_admin_once_per_launch() {
     let dir = tempfile::tempdir().unwrap();
     let record = dir.path().join("login");
     let profile = dir.path().join("network.toml");
@@ -142,7 +210,12 @@ fn desktop_requires_password_setup_then_login_before_loading_the_profile() {
     let mut desktop = desktop_with_record(&record, &profile);
     let context = egui::Context::default();
     theme::install(&context);
-    let output = render_desktop(&mut desktop, &context, vec![]);
+    let classroom = render_desktop(&mut desktop, &context, vec![]);
+    for label in ["上课", "学生", "教师", "课程号", "加入课程"] {
+        assert!(text_bounds(&classroom, label).is_some(), "missing {label}");
+    }
+    assert!(text_bounds(&classroom, "确认密码").is_none());
+    let output = open_admin(&mut desktop, &context);
     assert!(text_bounds(&output, "确认密码").is_some());
     assert!(text_bounds(&output, "连接设置").is_none());
     assert!(text_bounds(&output, "设置").is_none());
@@ -150,24 +223,123 @@ fn desktop_requires_password_setup_then_login_before_loading_the_profile() {
     type_password(&mut desktop, &context, &output, "输入密码", password);
     type_password(&mut desktop, &context, &output, "再输入一次", password);
     click(&mut desktop, &context, &output, "设置并登录");
-    assert!(desktop.unlock.is_none());
+    assert!(matches!(desktop.page, Page::Admin));
     assert_eq!(desktop.app.selected.as_ref().unwrap().0, profile);
 
+    let unlocked = render_desktop(&mut desktop, &context, vec![]);
+    click(&mut desktop, &context, &unlocked, "上课");
+    let reopened = open_admin(&mut desktop, &context);
+    assert!(text_bounds(&reopened, "登录").is_none());
+    assert!(text_bounds(&reopened, "连接设置").is_some());
+
+    let mut restarted = desktop_with_record(&record, &profile);
+    let output = open_admin(&mut restarted, &context);
+    assert!(text_bounds(&output, "确认密码").is_none());
+    assert!(text_bounds(&output, "连接设置").is_none());
+    assert!(restarted.app.selected.is_none());
+    type_password(&mut restarted, &context, &output, "输入密码", "wrong password");
+    click(&mut restarted, &context, &output, "登录");
+    let denied = render_desktop(&mut restarted, &context, vec![]);
+    assert!(text_bounds(&denied, "登录密码错误").is_some());
+    assert!(text_bounds(&denied, "连接设置").is_none());
+    type_password(&mut restarted, &context, &denied, "输入密码", password);
+    click(&mut restarted, &context, &denied, "登录");
+    let unlocked = render_desktop(&mut restarted, &context, vec![]);
+    assert!(text_bounds(&unlocked, "登录").is_none());
+    assert!(text_bounds(&unlocked, "连接设置").is_some());
+}
+
+#[test]
+fn settings_choose_the_next_start_page_without_bypassing_admin_login() {
+    let dir = tempfile::tempdir().unwrap();
+    let record = dir.path().join("login");
+    let profile = dir.path().join("network.toml");
     let mut desktop = desktop_with_record(&record, &profile);
     let context = egui::Context::default();
     theme::install(&context);
-    let output = render_desktop(&mut desktop, &context, vec![]);
-    assert!(text_bounds(&output, "确认密码").is_none());
-    type_password(&mut desktop, &context, &output, "输入密码", "wrong password");
-    click(&mut desktop, &context, &output, "登录");
-    let denied = render_desktop(&mut desktop, &context, vec![]);
-    assert!(text_bounds(&denied, "登录密码错误").is_some());
-    assert!(text_bounds(&denied, "连接设置").is_none());
-    type_password(&mut desktop, &context, &denied, "输入密码", password);
-    click(&mut desktop, &context, &denied, "登录");
-    let unlocked = render_desktop(&mut desktop, &context, vec![]);
-    assert!(text_bounds(&unlocked, "登录").is_none());
-    assert!(text_bounds(&unlocked, "连接设置").is_some());
+    let login = open_admin(&mut desktop, &context);
+    type_password(&mut desktop, &context, &login, "输入密码", "1234");
+    type_password(&mut desktop, &context, &login, "再输入一次", "1234");
+    click(&mut desktop, &context, &login, "设置并登录");
+    let overview = open_settings(&mut desktop, &context);
+    assert_settings_layout(&context, &overview, &["启动页面", "上课页", "管理员页"]);
+    click(&mut desktop, &context, &overview, "管理员页");
+    assert!(matches!(desktop.page, Page::Admin));
+
+    let mut restarted = desktop_with_record(&record, &profile);
+    assert!(matches!(restarted.page, Page::Locked(_)));
+    assert!(restarted.app.selected.is_none());
+    let restarted_context = egui::Context::default();
+    theme::install(&restarted_context);
+    let locked = render_desktop(&mut restarted, &restarted_context, vec![]);
+    assert!(text_bounds(&locked, "管理员登录").is_some());
+
+    let overview = render_desktop(&mut desktop, &context, vec![]);
+    click(&mut desktop, &context, &overview, "上课页");
+    assert!(matches!(desktop_with_record(&record, &profile).page, Page::Classroom));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn student_joins_sees_teacher_and_leaves_without_an_admin_login() {
+    use std::{thread, time::Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("network.toml");
+    let record = dir.path().join("login");
+    let (address, broker) = classroom_broker();
+    fs::write(dir.path().join(easytier_ui::classroom::api::CONFIG_FILE), address).unwrap();
+    fake_core(dir.path());
+    // Exercise the roster against a live monitor, without creating a TUN or opening RustDesk.
+    fs::write(
+        dir.path().join("peers.json"),
+        r#"[
+        {"hostname":"etui-class-student:abcd1234","cidr":"10.20.0.1/24","cost":"Local"},
+        {"hostname":"etui-class-teacher","cidr":"10.20.0.2/24","cost":"p2p"},
+        {"hostname":"etui-class-student:abcd5678","cidr":"10.20.0.3/24","cost":"relay(2)"}
+    ]"#,
+    )
+    .unwrap();
+    let mut desktop = desktop_with_record(&record, &profile);
+    let context = egui::Context::default();
+    theme::install(&context);
+    let initial = render_desktop(&mut desktop, &context, vec![]);
+    click(&mut desktop, &context, &initial, "教师");
+    let teacher = render_desktop(&mut desktop, &context, vec![]);
+    assert!(text_bounds(&teacher, "创建课程").is_some());
+    assert!(text_bounds(&teacher, "查询课程").is_some());
+    assert!(text_bounds(&teacher, "教师令牌").is_some());
+    click(&mut desktop, &context, &teacher, "学生");
+    let form = render_desktop(&mut desktop, &context, vec![]);
+    type_password(&mut desktop, &context, &form, "输入课程号", COURSE_CODE);
+    click(&mut desktop, &context, &form, "加入课程");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while desktop.app.connection.status() == Status::Stopped {
+        render_desktop(&mut desktop, &context, vec![]);
+        assert!(Instant::now() < deadline, "broker enrollment did not start a connection");
+        thread::sleep(Duration::from_millis(10));
+    }
+    broker.join().unwrap();
+    // Keep authorization out of this GUI test: the real config is verified separately.
+    desktop.app.connection.disconnect();
+    fs::write(&profile, "hostname = 'test'\n").unwrap();
+    desktop.app.connection.connect(&profile, "").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let roster = loop {
+        let output = render_desktop(&mut desktop, &context, vec![]);
+        if text_bounds(&output, "学生 · abcd5678").is_some() {
+            break output;
+        }
+        assert!(Instant::now() < deadline, "roster did not load");
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(text_bounds(&roster, "远程协助").is_some());
+    click(&mut desktop, &context, &roster, "管理员");
+    assert!(matches!(desktop.page, Page::Classroom));
+    click(&mut desktop, &context, &roster, "退出课程");
+    assert!(!desktop.classroom.active());
+    assert_eq!(desktop.app.connection.status(), Status::Stopped);
+    assert!(!record.exists());
 }
 
 #[test]
@@ -183,7 +355,7 @@ fn desktop_changes_the_login_password_in_settings_without_relocking() {
     let context = egui::Context::default();
     theme::install(&context);
     let render = |desktop: &mut Desktop| render_desktop(desktop, &context, vec![]);
-    let output = render(&mut desktop);
+    let output = open_admin(&mut desktop, &context);
     type_password(&mut desktop, &context, &output, "输入密码", "1234");
     click(&mut desktop, &context, &output, "登录");
 
@@ -200,38 +372,30 @@ fn desktop_changes_the_login_password_in_settings_without_relocking() {
     let saved = render(&mut desktop);
     assert_settings_layout(&context, &saved, &["本机登录密码已修改", "完成"]);
     click(&mut desktop, &context, &saved, "完成");
-    assert!(desktop.unlock.is_none());
+    assert!(matches!(desktop.page, Page::Admin));
     assert_eq!(desktop.app.selected.as_ref().unwrap().0, profile);
     Login::open(record).unwrap().authenticate("abcd", "").unwrap();
 }
 
 #[test]
-fn desktop_skips_login_on_a_trusted_device_and_can_restore_it() {
+fn desktop_requires_admin_password_even_for_a_legacy_trusted_device() {
     let dir = tempfile::tempdir().unwrap();
     let record = dir.path().join("login");
     let profile = dir.path().join("network.toml");
-    fs::write(&profile, "hostname = 'Mac'").unwrap();
     let mut login = Login::open(record.clone()).unwrap();
     login.authenticate("1234", "1234").unwrap();
+    let mut bytes = fs::read(&record).unwrap();
+    bytes[..4].copy_from_slice(b"ETL0");
+    fs::write(&record, bytes).unwrap();
 
     let mut desktop = desktop_with_record(&record, &profile);
     let context = egui::Context::default();
     theme::install(&context);
-    let output = render_desktop(&mut desktop, &context, vec![]);
-    type_password(&mut desktop, &context, &output, "输入密码", "1234");
-    click(&mut desktop, &context, &output, "登录");
-    toggle_password_login(&mut desktop, &context, "关闭密码登录", "确认关闭");
-
-    let mut desktop = desktop_with_record(&record, &profile);
-    let context = egui::Context::default();
-    theme::install(&context);
-    let output = render_desktop(&mut desktop, &context, vec![]);
-    assert!(text_bounds(&output, "登录").is_none());
-    assert!(text_bounds(&output, "连接设置").is_some());
-    assert_eq!(desktop.app.selected.as_ref().unwrap().0, profile);
-    toggle_password_login(&mut desktop, &context, "开启密码登录", "确认开启");
-    assert!(desktop.unlock.is_none());
-    assert!(desktop_with_record(&record, &profile).unlock.is_some());
+    assert!(matches!(desktop.page, Page::Classroom));
+    let output = open_admin(&mut desktop, &context);
+    assert!(text_bounds(&output, "管理员登录").is_some());
+    assert!(text_bounds(&output, "连接设置").is_none());
+    assert!(desktop.app.selected.is_none());
 }
 
 #[test]
@@ -240,11 +404,12 @@ fn desktop_shows_rustdesk_status_before_opening_direct_ip_controls() {
     let record = dir.path().join("login");
     let mut login = Login::open(record.clone()).unwrap();
     login.authenticate("1234", "1234").unwrap();
-    login.set_password_required(false, "1234").unwrap();
-
     let mut desktop = desktop_with_record(&record, &dir.path().join("network.toml"));
     let context = egui::Context::default();
     theme::install(&context);
+    let output = open_admin(&mut desktop, &context);
+    type_password(&mut desktop, &context, &output, "输入密码", "1234");
+    click(&mut desktop, &context, &output, "登录");
     let mut overview = open_settings(&mut desktop, &context);
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     let status = loop {
@@ -261,17 +426,9 @@ fn desktop_shows_rustdesk_status_before_opening_direct_ip_controls() {
     assert_settings_layout(
         &context,
         &overview,
-        &[
-            "密码登录",
-            "修改密码",
-            "开启密码登录",
-            "RustDesk 局域网直连",
-            status,
-            "配置直连",
-            "关闭",
-        ],
+        &["管理员密码", "修改密码", "RustDesk 局域网直连", status, "配置直连", "关闭"],
     );
-    let password = assert_setting_row(&overview, "密码登录", "启动时无需密码", "开启密码登录");
+    let password = assert_setting_row(&overview, "管理员密码", "每次启动仅验证一次", "修改密码");
     let rustdesk = assert_setting_row(&overview, "RustDesk 局域网直连", status, "配置直连");
     assert!(password.bottom() < rustdesk.top());
     assert!((password.right() - rustdesk.right()).abs() <= 2.0);
@@ -309,18 +466,10 @@ fn assert_settings_layout(context: &egui::Context, output: &FullOutput, labels: 
     }
 }
 
-fn toggle_password_login(
-    desktop: &mut Desktop,
-    context: &egui::Context,
-    toggle: &str,
-    action: &str,
-) {
-    let overview = open_settings(desktop, context);
-    click(desktop, context, &overview, toggle);
-    render_desktop(desktop, context, vec![]);
-    let prompt = render_desktop(desktop, context, vec![]);
-    type_password(desktop, context, &prompt, "输入当前密码", "1234");
-    click(desktop, context, &prompt, action);
+fn open_admin(desktop: &mut Desktop, context: &egui::Context) -> FullOutput {
+    let output = render_desktop(desktop, context, vec![]);
+    click(desktop, context, &output, "管理员");
+    render_desktop(desktop, context, vec![])
 }
 
 fn open_settings(desktop: &mut Desktop, context: &egui::Context) -> FullOutput {
@@ -351,12 +500,12 @@ fn desktop_keeps_the_profile_locked_if_the_login_record_cannot_be_read() {
     let mut desktop = desktop_with_record(&record, &profile);
     let context = egui::Context::default();
     theme::install(&context);
-    let output = render_desktop(&mut desktop, &context, vec![]);
+    let output = open_admin(&mut desktop, &context);
     for label in ["连接设置", "设置并登录", "登录"] {
         assert!(text_bounds(&output, label).is_none());
     }
-    assert!(desktop.unlock.is_some());
-    assert_eq!(desktop.profile.as_deref(), Some(profile.as_path()));
+    assert!(matches!(desktop.page, Page::Locked(_)));
+    assert!(desktop.app.selected.is_none());
 }
 
 fn desktop_with_record(record: &std::path::Path, profile: &std::path::Path) -> Desktop {
@@ -369,10 +518,80 @@ fn desktop_with_record(record: &std::path::Path, profile: &std::path::Path) -> D
             system_hostname: "Mac".into(),
             error: None,
             invitations: invitations::Panel::default(),
+            fitted_height: None,
         },
         Login::open(record.into()),
         Some(profile.into()),
+        profile.with_file_name(easytier_ui::classroom::api::CONFIG_FILE),
+        Startup::open(record.with_file_name("startup")),
     )
+}
+
+#[cfg(target_os = "macos")]
+const COURSE_CODE: &str = "0123456789ab4def8123456789abcdef";
+
+#[cfg(target_os = "macos")]
+fn classroom_broker() -> (String, std::thread::JoinHandle<()>) {
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let worker = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut request = BufReader::new(&mut stream);
+        let mut line = String::new();
+        request.read_line(&mut line).unwrap();
+        assert_eq!(line, "POST /join HTTP/1.1\r\n");
+        let mut length = 0;
+        loop {
+            line.clear();
+            request.read_line(&mut line).unwrap();
+            if line == "\r\n" {
+                break;
+            }
+            let (name, value) = line.split_once(':').unwrap();
+            assert!(!name.eq_ignore_ascii_case("authorization"));
+            if name.eq_ignore_ascii_case("content-length") {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; length];
+        request.read_exact(&mut body).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["code"],
+            COURSE_CODE
+        );
+        let reply = serde_json::json!({
+            "code": COURSE_CODE,
+            "network": format!("etui-class-{COURSE_CODE}"),
+            "relay": "tcp://127.0.0.1:11010",
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        })
+        .to_string();
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{reply}", reply.len())
+            .unwrap();
+    });
+    (address, worker)
+}
+
+#[cfg(target_os = "macos")]
+fn fake_core(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    for (name, script) in [
+        (
+            "easytier-core",
+            "#!/bin/sh\nfor arg; do [ \"$arg\" != --check-config ] || exit 0; done\nexec sleep 30\n",
+        ),
+        ("easytier-cli", "#!/bin/sh\nexec /bin/cat \"$(dirname \"$0\")/peers.json\"\n"),
+    ] {
+        let path = dir.join(name);
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
 }
 
 fn render_desktop(
@@ -435,7 +654,7 @@ fn peer_columns_fit_typical_values_in_a_compact_view() {
         peers: vec![easytier_ui::Peer {
             hostname: "kong-MacAir.local".into(),
             protocol: "udp".into(),
-            latency: "123".into(),
+            latency: "1000".into(),
             upload: "137.32 kB".into(),
             download: "44.05 MB".into(),
             loss: "0.0%".into(),
@@ -449,7 +668,7 @@ fn peer_columns_fit_typical_values_in_a_compact_view() {
     let screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(920.0, 430.0)));
     let render = || {
         context.run(egui::RawInput { screen_rect, ..Default::default() }, |context| {
-            egui::CentralPanel::default().show(context, |ui| {
+            egui::CentralPanel::default().frame(theme::dashboard_page()).show(context, |ui| {
                 peers::table(ui, Some(&view), None, false, &Default::default());
             });
         })
@@ -462,13 +681,17 @@ fn peer_columns_fit_typical_values_in_a_compact_view() {
         "relay(2)",
         "udp",
         "warn",
-        "123 ms",
+        "1000 ms",
         "137.32 kB",
         "44.05 MB",
         "0.0%",
         "Symmetric",
         "2.7.1-abcdef0",
     ];
+    for (header, value) in [("虚拟 IPv4", labels[0]), ("主机名", labels[1])] {
+        let left = |label| text_bounds(&output, label).unwrap().0.left();
+        assert!((left(header) - left(value)).abs() < 2.0, "unaligned {header}");
+    }
     for label in labels {
         assert!(output.shapes.iter().any(|shape| {
             matches!(&shape.shape, Shape::Text(text) if text.galley.job.text == label
@@ -522,9 +745,9 @@ fn peer_table_spreads_columns_evenly_when_resized() {
                 _ => None,
             })
         };
-        let band = containing(theme::BORDER).expect("header band");
+        let band = containing(theme::TABLE_HEADER).expect("header band");
         let card = containing(egui::Color32::WHITE).expect("table card");
-        assert!((band.width() - (card.width() - 36.0)).abs() < 8.0);
+        assert!((band.width() - (card.width() - 28.0)).abs() < 8.0);
         (centers, output)
     };
     let (compact, _) = layout_at(920.0);

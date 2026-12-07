@@ -1,9 +1,12 @@
+pub mod classroom;
 pub mod connection;
 pub mod inspect;
 #[cfg(feature = "gui")]
 pub mod login;
 pub mod profile;
 pub mod remote;
+#[cfg(feature = "gui")]
+pub mod startup;
 
 use std::fmt;
 use std::io::Read;
