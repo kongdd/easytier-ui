@@ -11,26 +11,21 @@ https://{$CLASSROOM_HOST}:8443 {
 	tls {$CLASSROOM_TLS_CERT} {$CLASSROOM_TLS_KEY}
 
 	@classroom path /courses /join /teach /close
-	handle @classroom {
-		request_body {
-			max_size 4096
-		}
-		reverse_proxy 127.0.0.1:17452
-	}
-	handle {
-		respond 404
-	}
-}
-
-https://{$CLASSROOM_ADMIN_HOST}:8443 {
-	bind {$CLASSROOM_BIND:0.0.0.0}
-	tls {$CLASSROOM_TLS_CERT} {$CLASSROOM_TLS_KEY}
-
 	@admins remote_ip {$CLASSROOM_ADMIN_CIDRS:127.0.0.1 ::1}
-	handle @admins {
-		reverse_proxy 127.0.0.1:11211
-	}
-	handle {
-		respond 403
+	route {
+		handle @classroom {
+			request_body {
+				max_size 4096
+			}
+			reverse_proxy 127.0.0.1:17452 {
+				header_up -Cookie
+			}
+		}
+		handle @admins {
+			reverse_proxy 127.0.0.1:11211
+		}
+		handle {
+			respond 403
+		}
 	}
 }

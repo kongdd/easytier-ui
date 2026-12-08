@@ -58,16 +58,12 @@
 
 ### tengxun 的 8443 入口
 
-已准备 [Caddy 配置](../server/Caddyfile)和 `easytier-classroom-https.service`。两个域名共用 `8443`，按域名区分用途：
+课堂客户端和管理页共用 `https://ecohydro.top:8443`，复用现有域名，无需新增 DNS 记录。[Caddy](../server/Caddyfile) 按路径分流：
 
-- `https://classroom.ecohydro.top:8443`：师生客户端地址，转发到本机 `17452`。
-- `https://classroom-admin.ecohydro.top:8443`：管理页，转发到本机 `11211`；只接受白名单内的 IP，仍需 EasyTier Web 登录。初始白名单含本机和部署时的 SSH 来源 IP；后续可修改 `ingress/caddy.env` 中的 `CLASSROOM_ADMIN_CIDRS`。
+- `/courses`、`/join`、`/teach`、`/close` 转发到本机 `17452`，教师操作需令牌。
+- 浏览器直接打开根地址进入 EasyTier Web（本机 `11211`）。管理页仅允许白名单 IP，仍需登录。白名单在服务器 `~/.local/share/easytier-classroom/ingress/caddy.env` 的 `CLASSROOM_ADMIN_CIDRS`，修改后重启 `easytier-classroom-https`。
 
-配置目录为 `~/.local/share/easytier-classroom/ingress/`。上线前，将两个域名的 DNS A 记录指向服务器公网 IP（Cloudflare 选「仅 DNS」，让 IP 白名单匹配真实来源）；使用 DNS-01 签发覆盖两个域名的可信证书，将证书链和私钥分别放到 `fullchain.pem`、`privkey.pem`，私钥权限设为 `600`。仅开放 `8443` 不会自动签发证书。证书就绪后运行：
-
-```sh
-systemctl --user restart easytier-classroom-https
-```
+`8443` 使用独立的 Let's Encrypt 证书，通过 DNS-01 签发，不改现有 `80`、`443`。`amd` 上的 `easytier-classroom-cert-renew.timer` 每天检查续签。续签后，[部署脚本](../scripts/deploy-classroom-cert.sh) 校验证书并重启 `tengxun` 上的 `easytier-classroom-https`。
 
 ### SSH 管理
 
