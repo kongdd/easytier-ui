@@ -1,9 +1,11 @@
 """Regression tests for the live acceptance test's pass/fail predicates."""
 import ipaddress
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from unittest.mock import Mock
 
-from classroom_live import connected, disconnected, Node
+from classroom_live import connected, diagnose_group, disconnected, wait_for, Node
 
 
 class LiveChecks(unittest.TestCase):
@@ -41,6 +43,23 @@ class LiveChecks(unittest.TestCase):
         ]:
             self.student.peers.return_value = bad
             self.assertFalse(connected(self.nodes, self.cidr, ["foreign"]))
+
+    def test_timeout_diagnostics_do_not_pass_a_failed_check(self):
+        diagnose = Mock()
+        with self.assertRaisesRegex(AssertionError, "not converged"):
+            wait_for(lambda: False, "not converged", timeout=0, diagnose=diagnose)
+        diagnose.assert_called_once_with()
+
+    def test_diagnose_group_distinguishes_rpc_failure_from_missing_peer(self):
+        self.teacher.peers.return_value = None
+        self.teacher.rpc_error = "TimeoutExpired"
+        self.student.peers.return_value = {"student": self.view["student"]}
+        output = StringIO()
+        with redirect_stdout(output):
+            diagnose_group(self.nodes, self.cidr)
+        self.assertIn("teacher: RPC unavailable (TimeoutExpired)", output.getvalue())
+        self.assertIn("peers=1/2", output.getvalue())
+        self.assertIn("missing=[\x27teacher\x27]", output.getvalue())
 
     def test_gateway_disconnect_requires_successful_rpc_and_no_connection(self):
         node = Mock()

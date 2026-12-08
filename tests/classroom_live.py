@@ -40,12 +40,14 @@ def stop(process):
             process.wait()
 
 
-def wait_for(condition, message, timeout=60):
+def wait_for(condition, message, timeout=60, diagnose=None):
     until = time.monotonic() + timeout
     while time.monotonic() < until:
         if condition():
             return
         time.sleep(0.5)
+    if diagnose is not None:
+        diagnose()
     raise AssertionError(message)
 
 
@@ -133,6 +135,7 @@ class Node:
         file.chmod(0o600)
         self.command = self.prefix + ["easytier-core", "-c", str(file), "-r", self.address]
         self.directory = directory
+        self.rpc_error = None
         self.process = self.start()
         cleanup.callback(self.stop)
 
@@ -153,14 +156,20 @@ class Node:
         try:
             output = subprocess.check_output(
                 self.prefix + ["easytier-cli", "-p", self.address, "-o", "json", "peer", "list"],
-                stderr=subprocess.DEVNULL, timeout=3,
+                stderr=subprocess.DEVNULL, timeout=5,
+                # The CLI uses a multi-thread Tokio runtime; a short RPC does not
+                # need one worker per runner CPU for every simultaneous invocation.
+                env={**os.environ, "TOKIO_WORKER_THREADS": "1"},
             )
             rows = json.loads(output)
             if not isinstance(rows, list) or not any(row["hostname"] == self.name and row["cost"] == "Local" for row in rows):
+                self.rpc_error = "missing local peer row"
                 return None
+            self.rpc_error = None
             return rows
-        except (subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        except (subprocess.SubprocessError, ValueError, KeyError, TypeError) as error:
             # An RPC failure is NOT evidence that a peer route was removed.
+            self.rpc_error = type(error).__name__
             return None
 
 
@@ -171,7 +180,8 @@ class Node:
         try:
             return {row["hostname"]: ipaddress.IPv4Interface(row["cidr"]).ip
                     for row in rows if row["cidr"] and row["cost"] != "-"}
-        except (ValueError, KeyError, TypeError):
+        except (ValueError, KeyError, TypeError) as error:
+            self.rpc_error = type(error).__name__
             return None
 
     def gateway_disconnected(self):
@@ -183,11 +193,29 @@ class Node:
 
 
 def snapshots(nodes):
-    with ThreadPoolExecutor(max_workers=min(16, len(nodes))) as pool:
+    # Keep the observer from competing excessively with 40 real core processes.
+    with ThreadPoolExecutor(max_workers=min(4, len(nodes))) as pool:
         views = list(pool.map(lambda node: node.peers(), nodes))
     if any(view is None for view in views):
         return None
     return dict(zip((node.name for node in nodes), views))
+
+
+def diagnose_group(nodes, cidr):
+    """Print only synthetic peer names and addresses, never credentials/configs."""
+    names = {node.name for node in nodes}
+    with ThreadPoolExecutor(max_workers=min(4, len(nodes))) as pool:
+        views = list(pool.map(lambda node: node.peers(), nodes))
+    for node, view in zip(nodes, views):
+        if view is None:
+            print(f"{node.name}: RPC unavailable ({node.rpc_error})", flush=True)
+            continue
+        ips = [view[name] for name in names.intersection(view)]
+        missing = sorted(names.difference(view))
+        invalid = sum(ip not in cidr or ip in (cidr.network_address, cidr.broadcast_address) for ip in ips)
+        print(f"{node.name}: local={view.get(node.name)}, peers={len(ips)}/{len(names)}, "
+              f"duplicates={len(ips) - len(set(ips))}, invalid={invalid}, "
+              f"missing={missing}", flush=True)
 
 
 def connected(nodes, cidr, forbidden=()):
@@ -290,7 +318,12 @@ def test_courses(base, token, count, protected, tun):
         # Students in A start before the teacher; DHCP must converge when the teacher appears.
         group_a = [Node(cleanup, directory, f"a-student-{i}", access, False, topology)
                    for i, access in enumerate(sa)]
-        wait_for(lambda: connected(group_a, ca), "students did not obtain unique in-course IPs")
+        # EasyTier reconciles DHCP conflicts at randomized 5–10 s intervals.
+        # A 40-node cold start can require several rounds; keep the exact same
+        # all-node convergence predicate, but allow a bounded stress-test window.
+        convergence_timeout = 180 if count >= 20 else 60
+        wait_for(lambda: connected(group_a, ca), "students did not obtain unique in-course IPs",
+                 timeout=convergence_timeout, diagnose=lambda: diagnose_group(group_a, ca))
         group_a.append(Node(cleanup, directory, "a-teacher", ta, True, topology))
         group_b = [Node(cleanup, directory, "b-teacher", tb, True, topology)]
         group_b += [Node(cleanup, directory, f"b-student-{i}", access, False, topology)
@@ -298,7 +331,9 @@ def test_courses(base, token, count, protected, tun):
         names_a, names_b = ([node.name for node in group] for group in (group_a, group_b))
         healthy_a = lambda: connected(group_a, ca, names_b)
         healthy_b = lambda: connected(group_b, cb, names_a)
-        wait_for(lambda: healthy_a() and healthy_b(), "course membership, IP or isolation failed")
+        wait_for(lambda: healthy_a() and healthy_b(), "course membership, IP or isolation failed",
+                 timeout=convergence_timeout,
+                 diagnose=lambda: (diagnose_group(group_a, ca), diagnose_group(group_b, cb)))
         print(f"Two isolated courses, {count + 2} students, unique IPs and fixed teacher IPs.")
         if tun:
             ip_a, ip_b = ca.network_address + 1, cb.network_address + 1
@@ -311,13 +346,16 @@ def test_courses(base, token, count, protected, tun):
             print("Actual TUN/TCP data plane: intra-course success, cross-course blocked.")
         group_a[0].stop()
         wait_for(lambda: connected(group_a[1:], ca, names_b + [names_a[0]]) and healthy_b(),
-                 "student exit affected remaining members")
+                 "student exit affected remaining members", timeout=convergence_timeout)
         group_a[0].restart()
-        wait_for(lambda: healthy_a() and healthy_b(), "student reconnect failed")
+        wait_for(lambda: healthy_a() and healthy_b(), "student reconnect failed",
+                 timeout=convergence_timeout,
+                 diagnose=lambda: (diagnose_group(group_a, ca), diagnose_group(group_b, cb)))
         assert api(base, "/close", token, a)[0] == 200
         assert api(base, "/join", body=ja)[0] == 404
         assert api(base, "/teach", token, a)[0] == 404
-        wait_for(lambda: disconnected(group_a) and healthy_b(), "closing A did not revoke routes or affected B")
+        wait_for(lambda: disconnected(group_a) and healthy_b(), "closing A did not revoke routes or affected B",
+                 timeout=convergence_timeout)
         if tun:
             assert not tcp_probe(group_a[0], ip_a, port_a)
             assert tcp_probe(group_b[1], ip_b, port_b)

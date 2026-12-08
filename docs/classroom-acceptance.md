@@ -20,7 +20,7 @@ python3 tests/classroom_live.py https://test.example.com:8443 /path/to/test-toke
 python3 tests/classroom_live.py https://test.example.com:8443 /path/to/test-token --protected --students 40
 ```
 
-默认测试两门课程，其中 B 总是有密码，`--protected` 使两门均有密码。`--students 40` 在 A 启动 40 个学生节点。检查学生先上线、教师上线后的 DHCP 收敛、不同课程 IP 与路由隔离、退出重连、关课、旧课程号和旧凭据失效、其他课程不受影响。CLI 失败不会当作成功断网。
+默认测试两门课程，其中 B 总是有密码，`--protected` 使两门均有密码。`--students 40` 在 A 启动 40 个学生节点。检查学生先上线、教师上线后的 DHCP 收敛、不同课程 IP 与路由隔离、退出重连、关课、旧课程号和旧凭据失效、其他课程不受影响。CLI 失败不会当作成功断网。压力测试保持 40 个真实学生进程同时在线；限制观测 CLI 并发至 4 个及其 Tokio worker 数为 1，避免 CI 观测开销干扰组网。40 节点 DHCP 收敛等检查最多等待 180 秒，仍要求全员一致、IP 唯一；超时打印每个节点的 RPC 状态、虚拟地址和缺失节点，不打印凭据。
 
 真实 TCP 数据面测试只在一次性 Linux 测试机上以 root 执行，先把测试 EasyTier Web 网关的 `--gateway-peer-url` 设为 `tcp://172.31.250.1:22020`，其 Web API 和课堂 API 仍为本机回环地址。确认 `172.31.250.0/24` 没有被宿主机占用。脚本建立临时网桥及独立网络命名空间，退出后清理：
 
