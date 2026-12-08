@@ -288,11 +288,30 @@ def students(base, join, teacher, count):
 
 
 def tcp_probe(node, address, port):
-    command = [sys.executable, "-c",
-               "import socket,sys; s=socket.create_connection((sys.argv[1],int(sys.argv[2])),2); "
-               "s.sendall(b'course-probe'); assert s.makefile('rb').read(12)==b'course-probe'", str(address), str(port)]
+    # Only an explicit connect failure counts as isolation. Namespace/launcher
+    # failures and errors after establishing TCP must fail the acceptance test.
+    program = """import errno, socket, sys
+try:
+    s = socket.create_connection((sys.argv[1], int(sys.argv[2])), 2)
+except OSError as error:
+    if isinstance(error, TimeoutError) or error.errno in (
+        errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ECONNREFUSED, errno.ETIMEDOUT
+    ):
+        print("CONNECT_BLOCKED")
+        sys.exit(3)
+    raise
+with s:
+    s.sendall(b'course-probe')
+    assert s.makefile('rb').read(12) == b'course-probe'
+print("ECHO_OK")
+"""
+    command = [sys.executable, "-c", program, str(address), str(port)]
     result = subprocess.run(node.prefix + command, timeout=5, capture_output=True)
-    return result.returncode == 0
+    if result.returncode == 3 and result.stdout.strip() == b"CONNECT_BLOCKED":
+        return False
+    if result.returncode == 0 and result.stdout.strip() == b"ECHO_OK":
+        return True
+    raise AssertionError(f"{node.name}: TCP probe failed unexpectedly ({result.returncode})")
 
 
 def tcp_server(node, address, cleanup):
@@ -321,6 +340,10 @@ def test_courses(base, token, count, protected, tun):
         a, ta, ja = create_course(base, token, protected, cleanup)
         b, tb, jb = create_course(base, token, True, cleanup)
         assert a != b and ta["network"] != tb["network"]
+        if protected:
+            assert ja["password"] != jb["password"]
+            assert api(base, "/join", body={**ja, "password": jb["password"]})[0] == 403
+            assert api(base, "/join", body={**jb, "password": ja["password"]})[0] == 403
         ca, cb = (ipaddress.IPv4Network(t["cidr"]) for t in (ta, tb))
         assert ca.prefixlen == cb.prefixlen == 24 and not ca.overlaps(cb)
         if tun:
@@ -354,6 +377,9 @@ def test_courses(base, token, count, protected, tun):
             assert all(tcp_probe(node, ip_b, port_b) for node in group_b[1:])
             assert not tcp_probe(group_a[0], ip_b, port_b)
             assert not tcp_probe(group_b[1], ip_a, port_a)
+            # Both listeners must still be healthy after the negative probes.
+            assert tcp_probe(group_a[0], ip_a, port_a)
+            assert tcp_probe(group_b[1], ip_b, port_b)
             print("Actual TUN/TCP data plane: intra-course success, cross-course blocked.")
         group_a[0].stop()
         wait_for(lambda: connected(group_a[1:], ca, names_b + [names_a[0]]) and healthy_b(),
@@ -362,6 +388,8 @@ def test_courses(base, token, count, protected, tun):
         wait_for(lambda: healthy_a() and healthy_b(), "student reconnect failed",
                  timeout=convergence_timeout,
                  diagnose=lambda: (diagnose_group(group_a, ca), diagnose_group(group_b, cb)))
+        if tun:
+            assert tcp_probe(group_a[0], ip_a, port_a)
         assert api(base, "/close", token, a)[0] == 200
         assert api(base, "/join", body=ja)[0] == 404
         assert api(base, "/teach", token, a)[0] == 404

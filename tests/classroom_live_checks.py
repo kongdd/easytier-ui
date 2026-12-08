@@ -3,9 +3,9 @@ import ipaddress
 import unittest
 from contextlib import redirect_stdout
 from io import StringIO
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-from classroom_live import bind_device_for_relay, connected, diagnose_group, disconnected, wait_for, Node
+from classroom_live import bind_device_for_relay, connected, diagnose_group, disconnected, tcp_probe, wait_for, Node
 
 
 class LiveChecks(unittest.TestCase):
@@ -29,6 +29,21 @@ class LiveChecks(unittest.TestCase):
             self.assertFalse(bind_device_for_relay(relay))
         for relay in ("tcp://172.31.250.1:22020", "tcp://relay.example.com:22020"):
             self.assertTrue(bind_device_for_relay(relay))
+
+    def test_tcp_probe_only_accepts_explicit_connection_failure(self):
+        self.student.prefix = []
+        with patch("classroom_live.subprocess.run") as run:
+            for code, output, expected in [
+                (0, b"ECHO_OK\n", True), (3, b"CONNECT_BLOCKED\n", False),
+                (1, b"", None), (3, b"", None), (0, b"", None),
+                (1, b"CONNECT_BLOCKED\n", None),
+            ]:
+                run.return_value = Mock(returncode=code, stdout=output)
+                if expected is None:
+                    with self.assertRaises(AssertionError):
+                        tcp_probe(self.student, self.view["teacher"], 12345)
+                else:
+                    self.assertIs(tcp_probe(self.student, self.view["teacher"], 12345), expected)
 
     def test_valid_group(self):
         self.assertTrue(connected(self.nodes, self.cidr))
