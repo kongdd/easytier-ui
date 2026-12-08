@@ -17,6 +17,7 @@ class WebFixture:
         self.networks = {}
         self.credentials = {}
         self.enabled = True
+        self.issue_credentials = True
 
     def call(self, method, path, body=None):
         if path == f"{NETWORKS}/gateway-info":
@@ -48,6 +49,8 @@ class WebFixture:
         if method == "DELETE":
             del self.credentials[identifier]
             return None
+        if not self.issue_credentials:
+            raise ApiError(502)
         assert body["reusable"] is True
         credential = {
             **body,
@@ -81,7 +84,8 @@ class ClassroomTest(unittest.TestCase):
                 self.assertEqual(response.headers["Cache-Control"], "no-store")
                 return response.status, json.load(response)
         except HTTPError as error:
-            return error.code, json.load(error)
+            with error:
+                return error.code, json.load(error)
 
     def test_teacher_creates_and_ends_course_student_only_needs_code(self):
         self.assertEqual(self.request("GET", "/courses", token=TOKEN), (200, {"courses": []}))
@@ -112,6 +116,11 @@ class ClassroomTest(unittest.TestCase):
         other = str(uuid.uuid4())
         self.web.networks[other] = {"network_name": "unrelated"}
         self.assertEqual(self.request("POST", "/join", {"code": uuid.UUID(other).hex}), (404, {}))
+
+    def test_creation_rolls_back_when_web_cannot_issue_a_student_credential(self):
+        self.web.issue_credentials = False
+        self.assertEqual(self.request("POST", "/courses", token=TOKEN), (502, {}))
+        self.assertEqual(self.request("GET", "/courses", token=TOKEN), (200, {"courses": []}))
 
     def test_gateway_is_required_and_expired_student_credentials_are_rotated(self):
         self.web.enabled = False

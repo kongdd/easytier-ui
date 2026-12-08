@@ -18,6 +18,7 @@ CREDENTIAL = "classroom-student"
 TTL = 24 * 60 * 60
 MAX_BODY = 4096
 MAX_WEB_BODY = 2 * 1024 * 1024
+CODE_ROUTES = {("POST", path) for path in ("/teach", "/join", "/close")}
 
 
 class ApiError(Exception):
@@ -34,7 +35,8 @@ class Web:
     def __init__(self, url, username, password):
         self.url = url.rstrip("/")
         # EasyTier Web's login page sends the UTF-8 password as MD5 over TLS.
-        self.login = {"username": username, "password": hashlib.md5(password.encode(), usedforsecurity=False).hexdigest()}
+        digest = hashlib.md5(password.encode(), usedforsecurity=False).hexdigest()
+        self.login = {"username": username, "password": digest}
         self.http = build_opener(NoRedirect(), HTTPCookieProcessor(http.cookiejar.CookieJar()))
         self.ready = False
 
@@ -42,7 +44,12 @@ class Web:
         data = None if body is None else json.dumps(body).encode()
         request = Request(self.url + path, data, {"Content-Type": "application/json"}, method=method)
         with self.http.open(request, timeout=5) as response:
-            return None if response.status == 204 else json.loads(response.read(MAX_WEB_BODY + 1))
+            if response.status == 204:
+                return None
+            data = response.read(MAX_WEB_BODY + 1)
+            if len(data) > MAX_WEB_BODY:
+                raise ApiError(502)
+            return json.loads(data)
 
     def call(self, method, path, body=None):
         try:
@@ -52,14 +59,18 @@ class Web:
             try:
                 return self.request(method, path, body)
             except HTTPError as error:
-                if error.code == 404:
-                    raise ApiError(404) from None
+                error.close()
                 if error.code != 401:
                     raise
                 self.ready = False
                 self.request("POST", "/api/v1/auth/login", self.login)
                 self.ready = True
                 return self.request(method, path, body)
+        except HTTPError as error:
+            error.close()
+            if error.code == 404:
+                raise ApiError(404) from None
+            raise ApiError(502) from error
         except (URLError, OSError, ValueError) as error:
             raise ApiError(502) from error
 
@@ -99,7 +110,9 @@ class Classroom:
 
     def create(self):
         gateway = self.web.call("GET", f"{NETWORKS}/gateway-info")
-        if not (gateway["enabled"] and gateway["relay_data"] and gateway["peer_url"].startswith("tcp://")):
+        if not (gateway["enabled"] and gateway["relay_data"]):
+            raise ApiError(503)
+        if not gateway["peer_url"].startswith("tcp://"):
             raise ApiError(503)
         settings = {
             "display_name": "课堂",
@@ -108,7 +121,17 @@ class Classroom:
             "secure_mode": True,
         }
         network = self.web.call("POST", NETWORKS, {"settings": settings})
-        return {"code": course_code(network)}
+        code = course_code(network)
+        path = course_path(code)
+        try:
+            self.credential(path)
+        except ApiError:
+            try:
+                self.web.call("DELETE", path)
+            except ApiError:
+                pass
+            raise
+        return {"code": code}
 
     def network(self, code):
         path = course_path(code)
@@ -159,31 +182,35 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(400) from None
 
     def dispatch(self):
-        app = self.server.classroom
         route = (self.command, self.path)
         if route != ("POST", "/join") and not hmac.compare_digest(
             self.headers.get("Authorization", "").encode(), self.server.teacher_auth
         ):
             raise ApiError(401)
+        code = self.read_code() if route in CODE_ROUTES else None
+        app = self.server.classroom
+        with app.lock:
+            return self.route(app, route, code)
+
+    def route(self, app, route, code):
         match route:
             case ("GET", "/courses"):
                 return app.list()
             case ("POST", "/courses"):
                 return app.create()
             case ("POST", "/teach"):
-                return app.access(self.read_code(), teacher=True)
+                return app.access(code, teacher=True)
             case ("POST", "/join"):
-                return app.access(self.read_code(), teacher=False)
+                return app.access(code, teacher=False)
             case ("POST", "/close"):
-                return app.close(self.read_code())
+                return app.close(code)
             case _:
                 raise ApiError(404)
 
     def respond(self):
         self.connection.settimeout(8)
         try:
-            with self.server.classroom.lock:
-                body = self.dispatch()
+            body = self.dispatch()
             status = 200
         except ApiError as error:
             status, body = error.status, {}
@@ -211,7 +238,11 @@ def serve(address, classroom, token):
 
 
 def main():
-    web = Web(os.getenv("EASYTIER_WEB_URL", "http://127.0.0.1:11211"), os.environ["EASYTIER_WEB_USER"], os.environ["EASYTIER_WEB_PASSWORD"])
+    web = Web(
+        os.getenv("EASYTIER_WEB_URL", "http://127.0.0.1:11211"),
+        os.environ["EASYTIER_WEB_USER"],
+        os.environ["EASYTIER_WEB_PASSWORD"],
+    )
     token = os.environ["CLASSROOM_TEACHER_TOKEN"]
     if len(token) < 32 or not token.isascii() or not token.isalnum():
         raise SystemExit("CLASSROOM_TEACHER_TOKEN must be at least 32 alphanumeric characters")

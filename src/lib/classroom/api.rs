@@ -39,6 +39,7 @@ impl Client {
         }
         let http = Agent::config_builder()
             .max_redirects(0)
+            .max_redirects_will_error(true)
             .timeout_global(Some(Duration::from_secs(15)))
             .build()
             .into();

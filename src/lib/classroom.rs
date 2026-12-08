@@ -56,6 +56,9 @@ impl Access {
             enabled = true
             [flags]
             disable_upnp = true
+            disable_p2p = true
+            disable_tcp_hole_punching = true
+            disable_udp_hole_punching = true
             relay_network_whitelist = ""
         };
         let (table, key) = if teacher {
