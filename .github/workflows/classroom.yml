@@ -1,0 +1,82 @@
+name: Classroom acceptance
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  server:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Classroom API and acceptance-check regression tests
+        run: python3 -m unittest discover -s tests -p 'classroom_*.py' -v
+
+  gateway:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [tun, stress]
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install pinned EasyTier 2.7.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive=easytier-linux-x86_64-v2.7.1.zip
+          curl -fsSL --retry 3 "https://github.com/EasyTier/EasyTier/releases/download/v2.7.1/$archive" -o "$RUNNER_TEMP/$archive"
+          echo "8dc4f8576c7a4978c1f000630014b75ec88d172f6cb10935e72092ddd5ec7a9a  $RUNNER_TEMP/$archive" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/$archive" -d "$RUNNER_TEMP/easytier"
+          bin=$(dirname "$(find "$RUNNER_TEMP/easytier" -type f -name easytier-core -print -quit)")
+          test -f "$bin/easytier-web"
+          test -f "$bin/easytier-cli"
+          chmod +x "$bin/easytier-core" "$bin/easytier-cli" "$bin/easytier-web"
+          echo "$bin" >> "$GITHUB_PATH"
+      - name: Local real-gateway acceptance
+        shell: bash
+        env:
+          TEST_MODE: ${{ matrix.mode }}
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          chmod 700 "$work"
+          web_pid= classroom_pid=
+          cleanup() {
+            if [[ -n "$classroom_pid" ]]; then kill "$classroom_pid" 2>/dev/null || true; wait "$classroom_pid" 2>/dev/null || true; fi
+            if [[ -n "$web_pid" ]]; then kill "$web_pid" 2>/dev/null || true; wait "$web_pid" 2>/dev/null || true; fi
+            rm -rf "$work"
+          }
+          trap cleanup EXIT
+          if [[ "$TEST_MODE" == tun ]]; then
+            gateway=tcp://172.31.250.1:22020
+          else
+            gateway=tcp://127.0.0.1:22020
+          fi
+          # Default account is used ONLY in this ephemeral runner's isolated database.
+          # Do not reuse this deployment configuration on a production server.
+          easytier-web --db "$work/web.db" --api-server-addr 127.0.0.1 -a 11211 -c 22020 -p tcp \
+            --gateway-peer-url "$gateway" --gateway-relay-data > "$work/web.log" 2>&1 &
+          web_pid=$!
+          token=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+          printf '%s\n' "$token" > "$work/token"
+          EASYTIER_WEB_USER=user EASYTIER_WEB_PASSWORD=user CLASSROOM_TEACHER_TOKEN="$token" \
+            CLASSROOM_PASSWORD_DB="$work/passwords.db" python3 server/classroom.py > "$work/classroom.log" 2>&1 &
+          classroom_pid=$!
+          ready=false
+          for i in {1..30}; do
+            if curl -fsS --max-time 5 -H "Authorization: Bearer $token" http://127.0.0.1:17452/courses >/dev/null; then
+              ready=true; break
+            fi
+            sleep 1
+          done
+          if [[ "$ready" != true ]]; then echo 'Classroom or EasyTier Web did not become ready'; exit 1; fi
+          if [[ "$TEST_MODE" == tun ]]; then
+            sudo env "PATH=$PATH" python3 tests/classroom_live.py http://127.0.0.1:17452 "$work/token" --tun
+          else
+            python3 tests/classroom_live.py http://127.0.0.1:17452 "$work/token" --protected --students 40
+          fi

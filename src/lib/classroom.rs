@@ -4,7 +4,10 @@ use crate::{
     remote::{Targets, local_ip},
 };
 use serde::Deserialize;
-use std::io::{self, Write};
+use std::{
+    io::{self, Write},
+    net::{IpAddr, Ipv4Addr},
+};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 
@@ -27,6 +30,7 @@ pub struct Access {
     network: String,
     relay: String,
     key: String,
+    cidr: Option<String>,
 }
 
 impl Access {
@@ -57,12 +61,23 @@ impl Access {
             [secure_mode]
             enabled = true
             [flags]
+            // A local test gateway must be reached through loopback, not a physical NIC.
+            bind_device = (!loopback_relay(&self.relay))
             disable_upnp = true
             disable_p2p = true
             disable_tcp_hole_punching = true
             disable_udp_hole_punching = true
             relay_network_whitelist = ""
         };
+        if let Some(cidr) = &self.cidr {
+            let teacher_ip = teacher_ipv4(cidr)?;
+            if teacher {
+                config.insert("dhcp".into(), false.into());
+                config.insert("ipv4".into(), teacher_ip.into());
+            } else {
+                config.insert("dhcp".into(), cidr.clone().into());
+            }
+        }
         let (table, key) = if teacher {
             ("network_identity", "network_secret")
         } else {
@@ -72,6 +87,14 @@ impl Access {
         let mut file = NamedTempFile::new()?;
         file.write_all(config.to_string().as_bytes())?;
         Ok(file)
+    }
+}
+
+fn teacher_ipv4(cidr: &str) -> io::Result<String> {
+    let address = cidr.strip_suffix("/24").and_then(|ip| ip.parse::<Ipv4Addr>().ok());
+    match address.map(|ip| ip.octets()) {
+        Some([10, 200, subnet, 0]) => Ok(format!("10.200.{subnet}.1/24")),
+        _ => Err(invalid("课堂服务返回了无效的网段")),
     }
 }
 
@@ -113,6 +136,15 @@ fn valid_relay(relay: &str) -> bool {
         }
     };
     valid_host && port.parse::<u16>().is_ok_and(|port| port != 0)
+}
+
+fn loopback_relay(relay: &str) -> bool {
+    let Some((host, _)) = relay.strip_prefix("tcp://").and_then(|s| s.rsplit_once(':')) else {
+        return false;
+    };
+    let host = host.trim_matches(['[', ']']);
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 fn invalid(message: &str) -> io::Error {
