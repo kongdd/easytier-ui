@@ -1,12 +1,15 @@
+import json
+import tempfile
 import threading
 import time
 import unittest
 import uuid
+from contextlib import closing
+from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
-import json
 
-from server.classroom import ApiError, Classroom, NETWORKS, PREFIX, serve
+from server.classroom import ApiError, Classroom, LOCKED_PREFIX, NETWORKS, PREFIX, Passwords, serve
 
 TOKEN = "a" * 48
 RELAY = "tcp://relay.example.org:22020"
@@ -64,7 +67,12 @@ class WebFixture:
 class ClassroomTest(unittest.TestCase):
     def setUp(self):
         self.web = WebFixture()
-        self.server = serve(("127.0.0.1", 0), Classroom(self.web), TOKEN)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.password_path = Path(directory.name) / "passwords.db"
+        self.passwords = Passwords(self.password_path)
+        self.addCleanup(self.passwords.close)
+        self.server = serve(("127.0.0.1", 0), Classroom(self.web, self.passwords), TOKEN)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
 
@@ -109,7 +117,10 @@ class ClassroomTest(unittest.TestCase):
         self.assertEqual(self.request("GET", "/courses", token=TOKEN), (200, {"courses": []}))
 
     def test_student_cannot_manage_courses_and_course_code_must_be_random_id(self):
-        for method, path in [("GET", "/courses"), ("POST", "/courses"), ("POST", "/teach"), ("POST", "/close")]:
+        for method, path in [
+            ("GET", "/courses"), ("POST", "/courses"), ("POST", "/courses/protected"),
+            ("POST", "/teach"), ("POST", "/close"),
+        ]:
             self.assertEqual(self.request(method, path), (401, {}))
         self.assertEqual(self.request("POST", "/join", {"code": "7A"}), (400, {}))
         self.assertEqual(self.request("POST", "/join", {"code": uuid.uuid4().hex}), (404, {}))
@@ -117,10 +128,41 @@ class ClassroomTest(unittest.TestCase):
         self.web.networks[other] = {"network_name": "unrelated"}
         self.assertEqual(self.request("POST", "/join", {"code": uuid.UUID(other).hex}), (404, {}))
 
+    def test_protected_course_requires_password_and_does_not_share_the_network_secret(self):
+        password = "课程口令-2026"
+        self.assertEqual(
+            self.request("POST", "/courses/protected", {"password": "short"}, TOKEN), (400, {}),
+        )
+        status, course = self.request("POST", "/courses/protected", {"password": password}, TOKEN)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.request("POST", "/join", course), (403, {}))
+        self.assertEqual(self.request("POST", "/join", {**course, "password": "Wrong-password"}), (403, {}))
+        status, teacher = self.request("POST", "/teach", course, TOKEN)
+        self.assertEqual(status, 200)
+        status, student = self.request("POST", "/join", {**course, "password": password})
+        self.assertEqual(status, 200)
+        network = student["network"]
+        self.assertTrue(network.startswith(LOCKED_PREFIX))
+        self.assertNotIn(student["key"], [password, teacher["key"]])
+        with closing(Passwords(self.password_path)) as restored:
+            self.assertTrue(restored.allows(network, password.encode()))
+        self.assertEqual(self.request("POST", "/close", course, TOKEN), (200, {}))
+        self.assertFalse(self.passwords.allows(network, password.encode()))
+
+    def test_missing_password_state_does_not_open_a_protected_course(self):
+        password = "course-pass"
+        _, course = self.request("POST", "/courses/protected", {"password": password}, TOKEN)
+        _, teacher = self.request("POST", "/teach", course, TOKEN)
+        self.passwords.remove(teacher["network"])
+        self.assertEqual(self.request("POST", "/join", {**course, "password": password}), (403, {}))
+        self.assertEqual(self.request("POST", "/join", course), (403, {}))
+
     def test_creation_rolls_back_when_web_cannot_issue_a_student_credential(self):
         self.web.issue_credentials = False
-        self.assertEqual(self.request("POST", "/courses", token=TOKEN), (502, {}))
+        for path in ("/courses", "/courses/protected"):
+            self.assertEqual(self.request("POST", path, {"password": "course-pass"}, TOKEN), (502, {}))
         self.assertEqual(self.request("GET", "/courses", token=TOKEN), (200, {"courses": []}))
+        self.assertEqual(self.passwords.db.execute("SELECT count(*) FROM passwords").fetchone(), (0,))
 
     def test_gateway_is_required_and_expired_student_credentials_are_rotated(self):
         self.web.enabled = False

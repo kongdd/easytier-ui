@@ -13,7 +13,7 @@ pub mod api;
 
 const TEACHER: &str = "etui-class-teacher";
 const STUDENT: &str = "etui-class-student:";
-const NETWORK_PREFIX: &str = "etui-class-";
+const NETWORK_PREFIXES: [&str; 2] = ["etui-class-", "etui-locked-class-"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Member<'a> {
@@ -32,7 +32,9 @@ pub struct Access {
 impl Access {
     pub fn profile(&self, teacher: bool) -> io::Result<NamedTempFile> {
         if !valid_code(&self.code)
-            || !self.network.strip_prefix(NETWORK_PREFIX).is_some_and(valid_code)
+            || !NETWORK_PREFIXES
+                .iter()
+                .any(|prefix| self.network.strip_prefix(prefix).is_some_and(valid_code))
             || !valid_relay(&self.relay)
             || self.key.len() != 44
             || !self.key.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))

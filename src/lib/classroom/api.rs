@@ -55,20 +55,44 @@ impl Client {
         Ok(result.courses.into_iter().filter(|code| valid_code(code)).collect())
     }
 
-    pub fn create(&self, token: &str) -> io::Result<String> {
+    pub fn create(&self, token: &str, password: &str) -> io::Result<String> {
         #[derive(serde::Deserialize)]
         struct Course {
             code: String,
         }
-        let result: Course = self.request("/courses", Some(token), Some(json!({})))?;
+        let (path, body) = if password.is_empty() {
+            ("/courses", json!({}))
+        } else {
+            if password.chars().count() < 8 || password.len() > 128 {
+                return Err(invalid("课程密码至少 8 个字符，最多 128 字节"));
+            }
+            ("/courses/protected", json!({"password": password}))
+        };
+        let result: Course = self.request(path, Some(token), Some(body))?;
         checked_code(&result.code)?;
         Ok(result.code)
     }
 
-    pub fn access(&self, code: &str, token: Option<&str>) -> io::Result<Access> {
+    pub fn teach(&self, code: &str, token: &str) -> io::Result<Access> {
+        self.access("/teach", code, Some(token), json!({"code": code}))
+    }
+
+    pub fn join(&self, code: &str, password: &str) -> io::Result<Access> {
+        if password.len() > 128 {
+            return Err(invalid("课程密码最多 128 字节"));
+        }
+        self.access("/join", code, None, json!({"code": code, "password": password}))
+    }
+
+    fn access(
+        &self,
+        path: &str,
+        code: &str,
+        token: Option<&str>,
+        body: Value,
+    ) -> io::Result<Access> {
         checked_code(code)?;
-        let path = if token.is_some() { "/teach" } else { "/join" };
-        let access: Access = self.request(path, token, Some(json!({"code": code})))?;
+        let access: Access = self.request(path, token, Some(body))?;
         if access.code != code {
             return Err(invalid("课堂服务返回了不同的课程号"));
         }
@@ -105,8 +129,13 @@ impl Client {
                 request.call()
             }
         }
-        .map_err(service_error)?;
-        response.body_mut().with_config().limit(128 * 1024).read_json().map_err(service_error)
+        .map_err(|err| service_error(path, err))?;
+        response
+            .body_mut()
+            .with_config()
+            .limit(128 * 1024)
+            .read_json()
+            .map_err(|err| service_error(path, err))
     }
 }
 
@@ -124,10 +153,12 @@ fn teacher_auth(token: &str) -> io::Result<zeroize::Zeroizing<String>> {
     Ok(format!("Bearer {token}").into())
 }
 
-fn service_error(error: Error) -> io::Error {
+fn service_error(path: &str, error: Error) -> io::Error {
     io::Error::other(match error {
+        Error::StatusCode(403) if path == "/join" => "请输入正确的课程密码",
         Error::StatusCode(401 | 403) => "教师令牌无效",
         Error::StatusCode(404) => "课程不存在或已结束",
+
         Error::StatusCode(503) => "EasyTier Web 网关未启用 TCP 转发",
         _ => "课堂服务请求失败，请检查部署或网络",
     })

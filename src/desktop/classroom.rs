@@ -22,6 +22,7 @@ struct Form {
     teacher: bool,
     course: String,
     token: Zeroizing<String>,
+    password: Zeroizing<String>,
     courses: Option<Vec<String>>,
 }
 
@@ -33,8 +34,9 @@ struct Session {
 
 enum Action {
     List,
-    Create,
-    Access(String, bool),
+    Create(Zeroizing<String>),
+    Teach(String),
+    Join(String, Zeroizing<String>),
     Close(String),
 }
 
@@ -49,10 +51,9 @@ impl Action {
     fn run(self, client: Client, token: &str) -> io::Result<Reply> {
         Ok(match self {
             Self::List => Reply::List(client.list(token)?),
-            Self::Create => Reply::Created(client.create(token)?),
-            Self::Access(code, teacher) => {
-                Reply::Access(client.access(&code, teacher.then_some(token))?, teacher)
-            }
+            Self::Create(password) => Reply::Created(client.create(token, &password)?),
+            Self::Teach(code) => Reply::Access(client.teach(&code, token)?, true),
+            Self::Join(code, password) => Reply::Access(client.join(&code, &password)?, false),
             Self::Close(code) => {
                 client.close(&code, token)?;
                 Reply::Closed(code)
@@ -72,6 +73,7 @@ impl Panel {
 
     pub(super) fn clear_token(&mut self) {
         self.form.token.zeroize();
+        self.form.password.zeroize();
         self.form.courses = None;
     }
 
@@ -242,20 +244,22 @@ impl Form {
             return self.manage(ui);
         }
         theme::field(ui, "课程号", "输入课程号", &mut self.course, false);
+        theme::field(ui, "课程密码", "教师设置了密码才填写", &mut self.password, true);
         ui.add_space(7.0);
         ui.add_sized([ui.available_width(), 40.0], theme::primary("加入课程"))
             .clicked()
-            .then(|| Action::Access(self.course.trim().into(), false))
+            .then(|| Action::Join(self.course.trim().into(), std::mem::take(&mut self.password)))
     }
 
     fn manage(&mut self, ui: &mut egui::Ui) -> Option<Action> {
         if theme::field(ui, "教师令牌", "输入教师令牌", &mut self.token, true).changed() {
             self.courses = None;
         }
+        theme::field(ui, "课程密码", "可选，至少 8 个字符", &mut self.password, true);
         let action = ui
             .horizontal(|ui| {
                 if ui.add(theme::primary("创建课程")).clicked() {
-                    Some(Action::Create)
+                    Some(Action::Create(std::mem::take(&mut self.password)))
                 } else if ui.button("查询课程").clicked() {
                     Some(Action::List)
                 } else {
@@ -277,6 +281,7 @@ impl Form {
     }
 
     fn heading(&mut self, ui: &mut egui::Ui) {
+        let was_teacher = self.teacher;
         ui.horizontal(|ui| {
             theme::title(ui, if self.teacher { "开始授课" } else { "加入课堂" });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -296,10 +301,13 @@ impl Form {
                 );
             });
         });
+        if self.teacher != was_teacher {
+            self.password.zeroize();
+        }
         let description = if self.teacher {
-            "创建、查询课程，再把课程号发给学生。"
+            "创建课程后，将课程号和所设密码发给学生。"
         } else {
-            "输入教师分享的课程号即可加入。"
+            "输入教师分享的课程号，按需填写密码。"
         };
         ui.label(RichText::new(description).size(13.0).color(theme::MUTED));
     }
@@ -313,7 +321,7 @@ fn course_row(ui: &mut egui::Ui, code: &str) -> Option<Action> {
                 ui.ctx().copy_text(code.into());
             }
             if ui.button("进入课程").clicked() {
-                Some(Action::Access(code.into(), true))
+                Some(Action::Teach(code.into()))
             } else if ui.button("结束课程").clicked() {
                 Some(Action::Close(code.into()))
             } else {

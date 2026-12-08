@@ -3,13 +3,13 @@
 ## 教师
 
 1. 打开 EasyTier UI，选择「上课 → 教师」，输入部署者提供的**教师令牌**。它不是本机管理员密码，也不是 EasyTier Web 密码。
-2. 点「创建课程」。如果课程已经建好，点「查询课程」找回课程号。
-3. 点「进入课程」上线，再点「复制课程号」，把课程号私发给学生。只创建、不进入，学生会看到「等待教师上线…」。
+2. 可设置课程密码（至少 8 个字符，最多 128 个 UTF-8 字节），再点「创建课程」；留空即可只凭课程号加入。已建好的课程可点「查询课程」找回。
+3. 点「进入课程」上线，再点「复制课程号」，把课号和所设密码私发给学生。只创建、不进入，学生会看到「等待教师上线…」。
 4. 下课时点「结束课程」。这会删除 EasyTier Web 中的网络组，旧课程号无法再用。关闭窗口不是结束课程。
 
 ## 学生
 
-1. 打开 EasyTier UI，选择「上课 → 学生」，粘贴老师发来的 **32 位课程号**，点「加入课程」。不需要密码、账号或教师令牌。
+1. 打开 EasyTier UI，选择「上课 → 学生」，粘贴老师发来的 **32 位课程号**；老师设了密码才填写课程密码，再点「加入课程」。学生不需要账号或教师令牌。
 2. 教师上线且网络可达后，会出现「在线成员」。学生仅显示临时编号，不用于身份认证或考勤。
 3. 点「退出课程」仅断开自己的连接。提示「等待教师上线…」时，先确认老师已经点了「进入课程」，再检查网络。
 
@@ -54,13 +54,13 @@
 3. 用可信证书配置 HTTPS 反代，将请求转发到 `http://127.0.0.1:17452`。使用 `8443` 时，客户端地址须带端口（如 `https://class.example.com:8443`）；复用 `443` 时可省略。保留 `Authorization` 头，对 `POST /join` 限速，不记录请求体或认证头。师生都用同一个服务地址，令牌只发给教师。
 4. 将课堂服务地址单独写入一行 `classroom-api.txt`：Windows 放在 `easytier-ui.exe` 旁（打包时放进 `payload`）；macOS 打包时设 `CLASSROOM_API_FILE=/path/to/classroom-api.txt`，不要直接修改已签名的应用。文件里只放地址，不放令牌或密码。
 
-知道课程号就能加入，不要公开分享。学生拿到的是有效期最长 24 小时的入网凭据，不是组网密码。持有教师令牌的人可管理该专用账号下的所有课堂。
+不要公开分享课程号、课程密码。课堂密码与 EasyTier 网络密钥独立；学生拿到的是最长 24 小时的入网凭据。密码只保存加盐哈希，数据库默认为服务工作目录下的 `classroom-passwords.db`（可用 `CLASSROOM_PASSWORD_DB` 指定）。请与 EasyTier Web 数据库一起备份；密码库丢失时受保护课程拒绝入课。持有教师令牌的人可管理专用账号下的所有课堂。
 
 ### tengxun 的 8443 入口
 
 课堂客户端和管理页共用 `https://ecohydro.top:8443`，复用现有域名，无需新增 DNS 记录。[Caddy](../server/Caddyfile) 按路径分流：
 
-- `/courses`、`/join`、`/teach`、`/close` 转发到本机 `17452`，教师操作需令牌。
+- `/courses`、`/courses/protected`、`/join`、`/teach`、`/close` 转发到本机 `17452`，教师操作需令牌。
 - 浏览器直接打开根地址进入 EasyTier Web（本机 `11211`）。管理页仅允许白名单 IP，仍需登录。白名单在服务器 `~/.local/share/easytier-classroom/ingress/caddy.env` 的 `CLASSROOM_ADMIN_CIDRS`，修改后重启 `easytier-classroom-https`。
 
 `8443` 使用独立的 Let's Encrypt 证书，通过 DNS-01 签发，不改现有 `80`、`443`。`amd` 上的 `easytier-classroom-cert-renew.timer` 每天检查续签。续签后，[部署脚本](../scripts/deploy-classroom-cert.sh) 校验证书并重启 `tengxun` 上的 `easytier-classroom-https`。
@@ -79,11 +79,11 @@ ssh -N -L 127.0.0.1:11212:127.0.0.1:11211 your-server
 
 同机测试时，网关的 `--gateway-peer-url` 用 `tcp://127.0.0.1:22020`，`classroom-api.txt` 用 `http://127.0.0.1:17452`。回环地址只适用于同一台机器；网关监听端口仍应由防火墙限制在测试范围内。
 
-已部署的 macOS 测试环境将令牌保存在 `~/Library/Application Support/org.course-assistant.easytier-ui/classroom-test/teacher-token`。新版客户端已经配置本机课堂地址。打开客户端即可按前面的步骤操作；也可从仓库根目录执行联调（`easytier-core` 和 `easytier-cli` 须在 `PATH` 中）：
+本机 macOS 测试环境的令牌保存在 `~/Library/Application Support/org.course-assistant.easytier-ui/classroom-test/teacher-token`。安装的客户端默认连公网课堂；若要用它测试本机服务，请用本机地址重新打包。也可从仓库根目录执行联调（`easytier-core` 和 `easytier-cli` 须在 `PATH` 中）：
 
 ```sh
 python3 tests/classroom_live.py http://127.0.0.1:17452 \
   "$HOME/Library/Application Support/org.course-assistant.easytier-ui/classroom-test/teacher-token"
 ```
 
-脚本自动建课、启动师生节点、检查互见、关课并验证旧号失效；不启用 TUN，也不测试 RustDesk。跨设备实测请使用 HTTPS 课堂地址和两端均可达的网关地址。
+脚本自动建课、启动师生节点、检查互见、关课并验证旧号失效。可在末尾加 `--protected` 测试受密码保护的课程（缺密码及错密码均应拒绝）。不启用 TUN，也不测试 RustDesk。跨设备实测请使用 HTTPS 课堂地址和两端均可达的网关地址。

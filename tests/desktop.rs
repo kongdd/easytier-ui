@@ -192,8 +192,9 @@ fn classroom_layout_keeps_navigation_and_join_action_visible_at_supported_sizes(
         assert!(visible("上课").right() < visible("管理员").left());
         assert!(visible("课堂空间").right() < visible("加入课堂").left());
         assert!(visible("加入课堂").right() < visible("学生").left());
-        assert!(visible("课程号").bottom() < visible("加入课程").top());
-        for label in ["课程密码", "姓名", "学号", "教师令牌"] {
+        assert!(visible("课程号").bottom() < visible("课程密码").top());
+        assert!(visible("课程密码").bottom() < visible("加入课程").top());
+        for label in ["姓名", "学号", "教师令牌"] {
             assert!(text_bounds(&output, label).is_none());
         }
     }
@@ -279,6 +280,47 @@ fn settings_choose_the_next_start_page_without_bypassing_admin_login() {
     assert!(matches!(desktop_with_record(&record, &profile).page, Page::Classroom));
 }
 
+#[test]
+fn teacher_creates_a_password_protected_course_from_the_form() {
+    use serde_json::json;
+    use std::{thread, time::Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("network.toml");
+    let (address, broker) = classroom_broker(
+        "/courses/protected",
+        Some(concat!("Bearer ", "0123456789abcdef0123456789abcdef")),
+        json!({"password": COURSE_PASSWORD}),
+        json!({"code": COURSE_CODE}),
+    );
+    fs::write(dir.path().join(easytier_ui::classroom::api::CONFIG_FILE), address).unwrap();
+    let mut desktop = desktop_with_record(&dir.path().join("login"), &profile);
+    let context = egui::Context::default();
+    theme::install(&context);
+    let initial = render_desktop(&mut desktop, &context, vec![]);
+    click(&mut desktop, &context, &initial, "教师");
+    let form = render_desktop(&mut desktop, &context, vec![]);
+    type_password(
+        &mut desktop,
+        &context,
+        &form,
+        "输入教师令牌",
+        "0123456789abcdef0123456789abcdef",
+    );
+    type_password(&mut desktop, &context, &form, "可选，至少 8 个字符", COURSE_PASSWORD);
+    click(&mut desktop, &context, &form, "创建课程");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let output = render_desktop(&mut desktop, &context, vec![]);
+        if text_bounds(&output, COURSE_CODE).is_some() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "course was not created from the form");
+        thread::sleep(Duration::from_millis(10));
+    }
+    broker.join().unwrap();
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn student_joins_sees_teacher_and_leaves_without_an_admin_login() {
@@ -287,7 +329,17 @@ fn student_joins_sees_teacher_and_leaves_without_an_admin_login() {
     let dir = tempfile::tempdir().unwrap();
     let profile = dir.path().join("network.toml");
     let record = dir.path().join("login");
-    let (address, broker) = classroom_broker();
+    let (address, broker) = classroom_broker(
+        "/join",
+        None,
+        serde_json::json!({"code": COURSE_CODE, "password": COURSE_PASSWORD}),
+        serde_json::json!({
+            "code": COURSE_CODE,
+            "network": format!("etui-locked-class-{COURSE_CODE}"),
+            "relay": "tcp://127.0.0.1:11010",
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        }),
+    );
     fs::write(dir.path().join(easytier_ui::classroom::api::CONFIG_FILE), address).unwrap();
     fake_core(dir.path());
     // Exercise the roster against a live monitor, without creating a TUN or opening RustDesk.
@@ -312,6 +364,7 @@ fn student_joins_sees_teacher_and_leaves_without_an_admin_login() {
     click(&mut desktop, &context, &teacher, "学生");
     let form = render_desktop(&mut desktop, &context, vec![]);
     type_password(&mut desktop, &context, &form, "输入课程号", COURSE_CODE);
+    type_password(&mut desktop, &context, &form, "教师设置了密码才填写", COURSE_PASSWORD);
     click(&mut desktop, &context, &form, "加入课程");
     let deadline = Instant::now() + Duration::from_secs(3);
     while desktop.app.connection.status() == Status::Stopped {
@@ -527,11 +580,15 @@ fn desktop_with_record(record: &std::path::Path, profile: &std::path::Path) -> D
     )
 }
 
-#[cfg(target_os = "macos")]
 const COURSE_CODE: &str = "0123456789ab4def8123456789abcdef";
+const COURSE_PASSWORD: &str = "class-pass";
 
-#[cfg(target_os = "macos")]
-fn classroom_broker() -> (String, std::thread::JoinHandle<()>) {
+fn classroom_broker(
+    path: &'static str,
+    authorization: Option<&'static str>,
+    body: serde_json::Value,
+    reply: serde_json::Value,
+) -> (String, std::thread::JoinHandle<()>) {
     use std::{
         io::{BufRead, BufReader, Read, Write},
         net::TcpListener,
@@ -545,7 +602,8 @@ fn classroom_broker() -> (String, std::thread::JoinHandle<()>) {
         let mut request = BufReader::new(&mut stream);
         let mut line = String::new();
         request.read_line(&mut line).unwrap();
-        assert_eq!(line, "POST /join HTTP/1.1\r\n");
+        assert_eq!(line, format!("POST {path} HTTP/1.1\r\n"));
+        let mut auth = None;
         let mut length = 0;
         loop {
             line.clear();
@@ -554,24 +612,18 @@ fn classroom_broker() -> (String, std::thread::JoinHandle<()>) {
                 break;
             }
             let (name, value) = line.split_once(':').unwrap();
-            assert!(!name.eq_ignore_ascii_case("authorization"));
+            if name.eq_ignore_ascii_case("authorization") {
+                auth = Some(value.trim().to_owned());
+            }
             if name.eq_ignore_ascii_case("content-length") {
                 length = value.trim().parse().unwrap();
             }
         }
-        let mut body = vec![0; length];
-        request.read_exact(&mut body).unwrap();
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["code"],
-            COURSE_CODE
-        );
-        let reply = serde_json::json!({
-            "code": COURSE_CODE,
-            "network": format!("etui-class-{COURSE_CODE}"),
-            "relay": "tcp://127.0.0.1:11010",
-            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-        })
-        .to_string();
+        assert_eq!(auth.as_deref(), authorization);
+        let mut bytes = vec![0; length];
+        request.read_exact(&mut bytes).unwrap();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(), body);
+        let reply = reply.to_string();
         write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{reply}", reply.len())
             .unwrap();
     });

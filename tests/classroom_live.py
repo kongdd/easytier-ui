@@ -1,5 +1,6 @@
-"""Local EasyTier Web smoke test: python3 tests/classroom_live.py URL TOKEN_FILE."""
+"""EasyTier Web smoke test: python3 tests/classroom_live.py URL TOKEN_FILE [--protected]."""
 import json
+import secrets
 import socket
 import subprocess
 import sys
@@ -91,8 +92,10 @@ def wait_for(condition, message):
     raise AssertionError(message)
 
 
-def test_course(base, token):
-    status, course = api(base, "/courses", token, {})
+def test_course(base, token, protected=False):
+    password = secrets.token_urlsafe(18) if protected else None
+    route = "/courses/protected" if protected else "/courses"
+    status, course = api(base, route, token, {"password": password} if protected else {})
     assert status == 200, f"create: HTTP {status}"
     teacher_name, student_name = "etui-class-teacher", "etui-class-student:1234abcd"
     try:
@@ -100,9 +103,15 @@ def test_course(base, token):
         assert course["code"] in api(base, "/courses", token)[1]["courses"]
         assert api(base, "/teach", body=course)[0] == 401
         t_status, teacher = api(base, "/teach", token, course)
-        s_status, student = api(base, "/join", body=course)
+        join = course
+        if protected:
+            assert api(base, "/join", body=course)[0] == 403
+            assert api(base, "/join", body={**course, "password": "wrong-password"})[0] == 403
+            join = {**course, "password": password}
+        s_status, student = api(base, "/join", body=join)
         assert (t_status, s_status) == (200, 200)
-        assert teacher["network"] == student["network"] and teacher["key"] != student["key"]
+        assert teacher["network"] == student["network"]
+        assert student["key"] not in (teacher["key"], password)
         with tempfile.TemporaryDirectory(prefix="classroom-live-") as directory, ExitStack() as cleanup:
             t = launch(cleanup, Path(directory), teacher_name, teacher, True)
             s = launch(cleanup, Path(directory), student_name, student, False)
@@ -117,4 +126,4 @@ def test_course(base, token):
 
 
 if __name__ == "__main__":
-    test_course(sys.argv[1].rstrip("/"), Path(sys.argv[2]).read_text().strip())
+    test_course(sys.argv[1].rstrip("/"), Path(sys.argv[2]).read_text().strip(), "--protected" in sys.argv[3:])

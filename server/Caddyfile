@@ -10,7 +10,7 @@ https://{$CLASSROOM_HOST}:8443 {
 	bind {$CLASSROOM_BIND:0.0.0.0}
 	tls {$CLASSROOM_TLS_CERT} {$CLASSROOM_TLS_KEY}
 
-	@classroom path /courses /join /teach /close
+	@classroom path /courses /courses/protected /join /teach /close
 	@admins remote_ip {$CLASSROOM_ADMIN_CIDRS:127.0.0.1 ::1}
 	route {
 		handle @classroom {
