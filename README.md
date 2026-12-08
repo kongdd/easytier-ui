@@ -11,7 +11,7 @@ cargo build --locked -p easytier-ui --features gui --bin easytier-ui --target-di
 
 将可信的 EasyTier 2.7.1 `easytier-core`、`easytier-cli` 放在 `easytier-ui` 旁边。Windows 使用官方 `.exe` 及其运行组件，需要 TUN 时以管理员身份运行。macOS 首次使用 TUN 时授权安装特权助手，之后连接或重启无需再次授权；无 TUN 的中继不安装助手。只连接可信的 TOML。
 
-- **上课**：默认进入课堂页。教师设置课程号和密码，学生填写姓名、学号、课程号和密码。教师在线且课堂链路可用后，学生可看到在线成员；姓名、学号是成员自报信息，同课可见，不用于考勤或身份认证。点击「远程协助」发起 RustDesk 请求，被协助方需开启局域网直连并在本机确认。退出课程会断开课堂组网。
+- **上课**：教师凭令牌建课，学生只填课程号。操作、部署与本机测试见[课堂使用指南](docs/classroom.md)。
 - **管理员**：原有组网管理界面。首次使用时设置至少 4 个字符的本机密码，可在设置中修改。每次启动后首次进入「管理员」时验证，同次运行内切换菜单无需再输。可在设置中选择下次启动显示「上课」或「管理员」，默认「上课」。返回「上课」会断开管理组网。仅在当前系统账户保存加盐的 PBKDF2 哈希，不加密组网 TOML，也不限制 CLI。
 - **新建**：本机名称默认取系统主机名，可修改并保存到 TOML。填写网络名称、密码和一个连接节点，虚拟 IPv4 自动分配。密码写入本地 TOML，请勿分享。
 - **导入**：启动时预选 `~/.config/easytier/` 下唯一的 TOML，不自动连接。可调整本机名称后连接，不复制或重写原文件。路由、ACL 等高级配置由 core 解释；管理 RPC 绑定本机回环，按独立实例名查询，不展开环境变量。不直接导入官方 GUI 的内部存储。
@@ -20,12 +20,6 @@ cargo build --locked -p easytier-ui --features gui --bin easytier-ui --target-di
   Windows 使用系统 UAC，不依赖 PowerShell；被系统策略阻止或使用非默认安装时，请在 RustDesk 的「设置 → 安全」中手动设置。
 - **打洞诊断**：中继节点有本次连接的 UDP 打洞 RPC 错误时，表格的 `Log` 列显示次数，点击查看 RPC 方法及核心提供的错误原因。仅有中继路由不表示打洞失败。「重连并重试」会短暂断开本窗口的组网，由 core 重新尝试直连。
 - **断开**：仅停止本窗口启动的 core；正常退出窗口也会停止它。
-
-### 课堂部署
-
-教师与学生的应用须配同一可信 EasyTier 2.7.1 中继，支持安全模式及转发 `etui-class-*` 网络。将连接 URI（如 `tcp://relay.example.com:11010`）单独写入 `classroom-relay.txt`：Windows 放在 `easytier-ui.exe` 旁（可加入安装包的 `payload`），macOS 打包时设置 `CLASSROOM_RELAY_FILE=/path/to/classroom-relay.txt`。不内置公共中继。
-
-课程号支持 1–32 位字母、数字、下划线或短横线；密码至少 8 个字符，建议每堂课使用独立的强密码。课号和密码区分大小写。课堂使用共享密码，没有独立的教师身份认证。
 
 ### 安装包（Windows x64 / macOS Apple Silicon）
 
