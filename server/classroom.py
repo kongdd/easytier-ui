@@ -3,6 +3,7 @@
 import hashlib
 import hmac
 import http.cookiejar
+import ipaddress
 import json
 import os
 import sqlite3
@@ -19,6 +20,7 @@ LOCKED_PREFIX = "etui-locked-class-"
 NETWORKS = "/api/v1/networks"
 CREDENTIAL = "classroom-student"
 TTL = 24 * 60 * 60
+COURSE_POOL = ipaddress.IPv4Network("10.200.0.0/16")
 MAX_BODY = 4096
 MAX_WEB_BODY = 2 * 1024 * 1024
 BODY_ROUTES = {("POST", path) for path in ("/courses/protected", "/teach", "/join", "/close")}
@@ -140,6 +142,29 @@ class Passwords:
         self.db.close()
 
 
+def allocate_cidr(networks):
+    """Choose an unused /24 from the dedicated classroom account's pool."""
+    try:
+        occupied = [ipaddress.IPv4Network(n["virtual_cidr"]) for n in networks if n.get("virtual_cidr")]
+    except (ValueError, TypeError):
+        raise ApiError(502) from None
+    for candidate in COURSE_POOL.subnets(new_prefix=24):
+        if not any(candidate.overlaps(other) for other in occupied):
+            return str(candidate)
+    raise ApiError(409)
+
+
+def classroom_cidr(network):
+    # Old courses keep their existing DHCP behavior until they are closed.
+    value = network.get("virtual_cidr")
+    if value is None:
+        return None
+    cidr = ipaddress.IPv4Network(value)
+    if cidr.prefixlen != 24 or not cidr.subnet_of(COURSE_POOL):
+        raise ApiError(502)
+    return str(cidr)
+
+
 class Classroom:
     def __init__(self, web, passwords):
         self.web = web
@@ -167,11 +192,13 @@ class Classroom:
             raise
 
     def create_network(self, name):
+        networks = self.web.call("GET", NETWORKS)["networks"]
         settings = {
             "display_name": "课堂",
             "network_name": name,
             "networking_method": "Gateway",
             "secure_mode": True,
+            "virtual_cidr": allocate_cidr(networks),
         }
         code = course_code(self.web.call("POST", NETWORKS, {"settings": settings}))
         path = course_path(code)
@@ -212,6 +239,7 @@ class Classroom:
             "code": code,
             "network": name,
             "relay": network["peer_urls"][0],
+            "cidr": classroom_cidr(network),
             "key": network["network_secret"] if teacher else self.credential(path),
         }
 

@@ -24,6 +24,8 @@ fn teacher_and_student_join_the_same_gateway_with_separate_authentication() {
     };
     let teacher = read(true);
     let student = read(false);
+    assert_eq!(teacher["dhcp"].as_bool(), Some(true));
+    assert_eq!(student["dhcp"].as_bool(), Some(true));
     assert_eq!(teacher["network_identity"]["network_name"].as_str(), Some(NETWORK));
     assert_eq!(teacher["network_identity"]["network_secret"].as_str(), Some(KEY));
     assert_eq!(student["network_identity"]["network_name"].as_str(), Some(NETWORK));
@@ -36,6 +38,29 @@ fn teacher_and_student_join_the_same_gateway_with_separate_authentication() {
         student["hostname"].as_str().and_then(parse_member),
         Some(Member::Student(_))
     ));
+}
+
+#[test]
+fn classroom_profiles_use_the_assigned_subnet_and_teacher_address() {
+    let mut access = access(RELAY, NETWORK, KEY);
+    for (cidr, expected) in
+        [("10.200.0.0/24", "10.200.0.1/24"), ("10.200.255.0/24", "10.200.255.1/24")]
+    {
+        access.cidr = Some(cidr.into());
+        let teacher = access.profile(true).unwrap();
+        let student = access.profile(false).unwrap();
+        let teacher = fs::read_to_string(teacher.path()).unwrap().parse::<toml::Table>().unwrap();
+        let student = fs::read_to_string(student.path()).unwrap().parse::<toml::Table>().unwrap();
+        assert_eq!(teacher["dhcp"].as_bool(), Some(false));
+        assert_eq!(teacher["ipv4"].as_str(), Some(expected));
+        assert_eq!(student["dhcp"].as_str(), Some(cidr));
+        assert!(student.get("ipv4").is_none());
+    }
+    for cidr in ["10.200.1.1/24", "10.200.1.0/16", "10.201.1.0/24", "not-a-cidr"] {
+        access.cidr = Some(cidr.into());
+        assert!(access.profile(true).is_err());
+        assert!(access.profile(false).is_err());
+    }
 }
 
 #[test]

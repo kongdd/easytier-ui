@@ -1,11 +1,16 @@
-"""EasyTier Web smoke test: python3 tests/classroom_live.py URL TOKEN_FILE [--protected]."""
+"""Two-course gateway test; --tun adds Linux namespace/TCP checks (local gateway only)."""
+import argparse
+import ipaddress
 import json
+import os
 import secrets
+import select
 import socket
 import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 from urllib.error import HTTPError
@@ -18,48 +23,11 @@ def api(base, path, teacher=None, body=None):
         headers["Authorization"] = f"Bearer {teacher}"
     data = None if body is None else json.dumps(body).encode()
     try:
-        with urlopen(Request(base + path, data, headers), timeout=10) as response:
+        with urlopen(Request(base + path, data, headers), timeout=15) as response:
             return response.status, json.load(response)
     except HTTPError as error:
         with error:
             return error.code, json.load(error)
-
-
-def launch(cleanup, directory, name, access, teacher):
-    with socket.socket() as socket_for_port:
-        socket_for_port.bind(("127.0.0.1", 0))
-        address = f"127.0.0.1:{socket_for_port.getsockname()[1]}"
-    file = directory / f"{name}.toml"
-    secret = f'network_secret = "{access["key"]}"' if teacher else ""
-    credential = "" if teacher else f'local_private_key = "{access["key"]}"'
-    file.write_text(f'''
-        hostname = "{name}"
-        dhcp = true
-        listeners = []
-        stun_servers = []
-        tcp_stun_servers = []
-        [network_identity]
-        network_name = "{access["network"]}"
-        {secret}
-        [[peer]]
-        uri = "{access["relay"]}"
-        [secure_mode]
-        enabled = true
-        {credential}
-        [flags]
-        no_tun = true
-        disable_upnp = true
-        disable_p2p = true
-        disable_tcp_hole_punching = true
-        disable_udp_hole_punching = true
-        relay_network_whitelist = ""
-    ''')
-    process = subprocess.Popen(
-        ["easytier-core", "-c", str(file), "-r", address],
-        cwd=directory, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
-    cleanup.callback(stop, process)
-    return address
 
 
 def stop(process):
@@ -72,58 +40,307 @@ def stop(process):
             process.wait()
 
 
-def peers(address):
-    try:
-        output = subprocess.check_output(
-            ["easytier-cli", "-p", address, "-o", "json", "peer", "list"],
-            stderr=subprocess.DEVNULL, timeout=3,
-        )
-        return {row["hostname"] for row in json.loads(output) if row["cidr"] and row["cost"] != "-"}
-    except (subprocess.SubprocessError, ValueError):
-        return set()
-
-
-def wait_for(condition, message):
-    until = time.monotonic() + 25
+def wait_for(condition, message, timeout=60):
+    until = time.monotonic() + timeout
     while time.monotonic() < until:
         if condition():
             return
-        time.sleep(0.4)
+        time.sleep(0.5)
     raise AssertionError(message)
 
 
-def test_course(base, token, protected=False):
+class Topology:
+    """One TUN client per namespace; only the local gateway is reachable underneath."""
+    def __init__(self, cleanup):
+        self.cleanup = cleanup
+        self.tag = "ct" + secrets.token_hex(3)
+        self.index = 0
+        self.bridge = self.tag + "b"
+        if not sys.platform.startswith("linux") or os.geteuid() != 0:
+            raise RuntimeError("--tun requires root on a disposable Linux test host")
+        self.ip("link", "add", self.bridge, "type", "bridge")
+        cleanup.callback(self.remove, "link", "del", self.bridge)
+        self.ip("addr", "add", "172.31.250.1/24", "dev", self.bridge)
+        self.ip("link", "set", self.bridge, "up")
+
+    @staticmethod
+    def ip(*args):
+        subprocess.run(["ip", *args], check=True, timeout=10)
+
+    @staticmethod
+    def remove(*args):
+        subprocess.run(["ip", *args], check=False, timeout=10)
+
+    def node(self):
+        self.index += 1
+        ns = f"{self.tag}n{self.index}"
+        host = f"{self.tag}h{self.index}"
+        peer = f"{self.tag}p{self.index}"
+        self.ip("netns", "add", ns)
+        self.cleanup.callback(self.remove, "netns", "del", ns)
+        self.ip("link", "add", host, "type", "veth", "peer", "name", peer)
+        self.cleanup.callback(self.remove, "link", "del", host)
+        self.ip("link", "set", host, "master", self.bridge)
+        self.ip("link", "set", host, "up")
+        self.ip("link", "set", peer, "netns", ns)
+        self.ip("-n", ns, "link", "set", "lo", "up")
+        self.ip("-n", ns, "addr", "add", f"172.31.250.{self.index + 1}/24", "dev", peer)
+        self.ip("-n", ns, "link", "set", peer, "up")
+        return ["ip", "netns", "exec", ns]
+
+
+class Node:
+    def __init__(self, cleanup, directory, name, access, teacher, topology):
+        self.name = name
+        self.teacher = teacher
+        self.prefix = topology.node() if topology else []
+        if self.prefix:
+            # RPC sockets are private to each namespace.
+            self.address = "127.0.0.1:15888"
+        else:
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                self.address = f"127.0.0.1:{sock.getsockname()[1]}"
+        file = directory / f"{name}.toml"
+        cidr = ipaddress.IPv4Network(access["cidr"])
+        ipv4 = f"ipv4 = \"{cidr.network_address + 1}/24\"" if teacher else ""
+        dhcp = "false" if teacher else json.dumps(str(cidr))
+        secret = f'network_secret = {json.dumps(access["key"])}' if teacher else ""
+        credential = "" if teacher else f'local_private_key = {json.dumps(access["key"])}'
+        file.write_text(f'''
+            hostname = {json.dumps(name)}
+            dhcp = {dhcp}
+            {ipv4}
+            listeners = []
+            stun_servers = []
+            tcp_stun_servers = []
+            [network_identity]
+            network_name = {json.dumps(access["network"])}
+            {secret}
+            [[peer]]
+            uri = {json.dumps(access["relay"])}
+            [secure_mode]
+            enabled = true
+            {credential}
+            [flags]
+            no_tun = {str(not topology).lower()}
+            disable_upnp = true
+            disable_p2p = true
+            disable_tcp_hole_punching = true
+            disable_udp_hole_punching = true
+            relay_network_whitelist = ""
+        ''')
+        file.chmod(0o600)
+        self.command = self.prefix + ["easytier-core", "-c", str(file), "-r", self.address]
+        self.directory = directory
+        self.process = self.start()
+        cleanup.callback(self.stop)
+
+    def start(self):
+        return subprocess.Popen(self.command, cwd=self.directory,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def stop(self):
+        stop(self.process)
+
+    def restart(self):
+        self.stop()
+        self.process = self.start()
+
+    def rows(self):
+        if self.process.poll() is not None:
+            raise AssertionError(f"{self.name}: easytier-core exited ({self.process.returncode})")
+        try:
+            output = subprocess.check_output(
+                self.prefix + ["easytier-cli", "-p", self.address, "-o", "json", "peer", "list"],
+                stderr=subprocess.DEVNULL, timeout=3,
+            )
+            rows = json.loads(output)
+            if not isinstance(rows, list) or not any(row["hostname"] == self.name and row["cost"] == "Local" for row in rows):
+                return None
+            return rows
+        except (subprocess.SubprocessError, ValueError, KeyError, TypeError):
+            # An RPC failure is NOT evidence that a peer route was removed.
+            return None
+
+
+    def peers(self):
+        rows = self.rows()
+        if rows is None:
+            return None
+        try:
+            return {row["hostname"]: ipaddress.IPv4Interface(row["cidr"]).ip
+                    for row in rows if row["cidr"] and row["cost"] != "-"}
+        except (ValueError, KeyError, TypeError):
+            return None
+
+    def gateway_disconnected(self):
+        rows = self.rows()
+        if rows is None:
+            return False
+        return all(row["cost"] == "Local" or (row["cost"] == "-" and row.get("tunnel_proto") in ("", "-"))
+                   for row in rows)
+
+
+def snapshots(nodes):
+    with ThreadPoolExecutor(max_workers=min(16, len(nodes))) as pool:
+        views = list(pool.map(lambda node: node.peers(), nodes))
+    if any(view is None for view in views):
+        return None
+    return dict(zip((node.name for node in nodes), views))
+
+
+def connected(nodes, cidr, forbidden=()):
+    views = snapshots(nodes)
+    if views is None:
+        return False
+    names = {node.name for node in nodes}
+    forbidden = set(forbidden)
+    addresses = {}
+    for view in views.values():
+        if not names.issubset(view) or forbidden.intersection(view):
+            return False
+        for name in names:
+            ip = view[name]
+            if ip not in cidr or ip in (cidr.network_address, cidr.broadcast_address):
+                return False
+            if addresses.setdefault(name, ip) != ip:
+                return False
+    return (len(set(addresses.values())) == len(names)
+            and all(addresses[node.name] == cidr.network_address + 1 for node in nodes if node.teacher))
+
+
+def disconnected(nodes):
+    views = snapshots(nodes)
+    if views is None:
+        return False
+    names = {node.name for node in nodes}
+    return all(not ((names - {name}) & view.keys()) for name, view in views.items())
+
+
+def create_course(base, token, protected, cleanup):
     password = secrets.token_urlsafe(18) if protected else None
     route = "/courses/protected" if protected else "/courses"
     status, course = api(base, route, token, {"password": password} if protected else {})
     assert status == 200, f"create: HTTP {status}"
-    teacher_name, student_name = "etui-class-teacher", "etui-class-student:1234abcd"
-    try:
-        assert api(base, "/courses")[0] == 401
-        assert course["code"] in api(base, "/courses", token)[1]["courses"]
-        assert api(base, "/teach", body=course)[0] == 401
-        t_status, teacher = api(base, "/teach", token, course)
-        join = course
-        if protected:
-            assert api(base, "/join", body=course)[0] == 403
-            assert api(base, "/join", body={**course, "password": "wrong-password"})[0] == 403
-            join = {**course, "password": password}
-        s_status, student = api(base, "/join", body=join)
-        assert (t_status, s_status) == (200, 200)
-        assert teacher["network"] == student["network"]
-        assert student["key"] not in (teacher["key"], password)
-        with tempfile.TemporaryDirectory(prefix="classroom-live-") as directory, ExitStack() as cleanup:
-            t = launch(cleanup, Path(directory), teacher_name, teacher, True)
-            s = launch(cleanup, Path(directory), student_name, student, False)
-            wait_for(lambda: student_name in peers(t) and teacher_name in peers(s), "teacher and student are not mutually reachable")
-            print("Teacher and student see each other through the real gateway (no TUN).")
-            assert api(base, "/close", token, course)[0] == 200
-            wait_for(lambda: student_name not in peers(t) and teacher_name not in peers(s), "closed course still has peer routes")
-            assert api(base, "/join", body=course)[0] == 404
-            print("Closing the course removes routes and rejects the old code.")
-    finally:
-        api(base, "/close", token, course)
+    cleanup.callback(api, base, "/close", token, course)
+    assert course["code"] in api(base, "/courses", token)[1]["courses"]
+    assert api(base, "/teach", body=course)[0] == 401
+    assert api(base, "/close", body=course)[0] == 401
+    status, teacher = api(base, "/teach", token, course)
+    assert status == 200
+    if protected:
+        assert api(base, "/join", body=course)[0] == 403
+        assert api(base, "/join", body={**course, "password": "wrong-password"})[0] == 403
+    join = {**course, "password": password} if protected else course
+    return course, teacher, join
+
+
+def students(base, join, teacher, count):
+    def access(_):
+        status, student = api(base, "/join", body=join)
+        assert status == 200, f"join: HTTP {status}"
+        assert student["network"] == teacher["network"]
+        assert student["cidr"] == teacher["cidr"]
+        assert student["key"] not in (teacher["key"], join.get("password"))
+        return student
+    with ThreadPoolExecutor(max_workers=min(count, 16)) as executor:
+        return list(executor.map(access, range(count)))
+
+
+def tcp_probe(node, address, port):
+    command = [sys.executable, "-c",
+               "import socket,sys; s=socket.create_connection((sys.argv[1],int(sys.argv[2])),2); "
+               "s.sendall(b'course-probe'); assert s.makefile('rb').read(12)==b'course-probe'", str(address), str(port)]
+    result = subprocess.run(node.prefix + command, timeout=5, capture_output=True)
+    return result.returncode == 0
+
+
+def tcp_server(node, address, cleanup):
+    program = ("import socket,sys; s=socket.socket(); s.bind((sys.argv[1],0)); s.listen(); "
+               "print(s.getsockname()[1],flush=True);\n"
+               "while True:\n c,_=s.accept(); c.settimeout(2)\n"
+               " try:\n  data=c.makefile('rb').read(12); c.sendall(data)\n"
+               " except OSError: pass\n finally: c.close()\n")
+    process = subprocess.Popen(node.prefix + [sys.executable, "-c", program, str(address)],
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    cleanup.callback(stop, process)
+    # The listener binds only a verified local virtual IP; failure closes stdout.
+    if not select.select([process.stdout], [], [], 5)[0]:
+        raise AssertionError(f"{node.name}: TCP listener did not start")
+    line = process.stdout.readline()
+    if not line:
+        raise AssertionError(f"{node.name}: TCP server could not bind virtual IP")
+    return int(line.strip())
+
+
+def test_courses(base, token, count, protected, tun):
+    assert api(base, "/courses")[0] == 401
+    with tempfile.TemporaryDirectory(prefix="classroom-live-") as directory, ExitStack() as cleanup:
+        directory = Path(directory)
+        topology = Topology(cleanup) if tun else None
+        a, ta, ja = create_course(base, token, protected, cleanup)
+        b, tb, jb = create_course(base, token, True, cleanup)
+        assert a != b and ta["network"] != tb["network"]
+        ca, cb = (ipaddress.IPv4Network(t["cidr"]) for t in (ta, tb))
+        assert ca.prefixlen == cb.prefixlen == 24 and not ca.overlaps(cb)
+        if tun:
+            assert ta["relay"] == tb["relay"] == "tcp://172.31.250.1:22020", "--tun requires the dedicated local gateway URL"
+        sa, sb = students(base, ja, ta, count), students(base, jb, tb, 2)
+        # Students in A start before the teacher; DHCP must converge when the teacher appears.
+        group_a = [Node(cleanup, directory, f"a-student-{i}", access, False, topology)
+                   for i, access in enumerate(sa)]
+        wait_for(lambda: connected(group_a, ca), "students did not obtain unique in-course IPs")
+        group_a.append(Node(cleanup, directory, "a-teacher", ta, True, topology))
+        group_b = [Node(cleanup, directory, "b-teacher", tb, True, topology)]
+        group_b += [Node(cleanup, directory, f"b-student-{i}", access, False, topology)
+                    for i, access in enumerate(sb)]
+        names_a, names_b = ([node.name for node in group] for group in (group_a, group_b))
+        healthy_a = lambda: connected(group_a, ca, names_b)
+        healthy_b = lambda: connected(group_b, cb, names_a)
+        wait_for(lambda: healthy_a() and healthy_b(), "course membership, IP or isolation failed")
+        print(f"Two isolated courses, {count + 2} students, unique IPs and fixed teacher IPs.")
+        if tun:
+            ip_a, ip_b = ca.network_address + 1, cb.network_address + 1
+            port_a = tcp_server(group_a[-1], ip_a, cleanup)
+            port_b = tcp_server(group_b[0], ip_b, cleanup)
+            assert all(tcp_probe(node, ip_a, port_a) for node in group_a[:-1])
+            assert all(tcp_probe(node, ip_b, port_b) for node in group_b[1:])
+            assert not tcp_probe(group_a[0], ip_b, port_b)
+            assert not tcp_probe(group_b[1], ip_a, port_a)
+            print("Actual TUN/TCP data plane: intra-course success, cross-course blocked.")
+        group_a[0].stop()
+        wait_for(lambda: connected(group_a[1:], ca, names_b + [names_a[0]]) and healthy_b(),
+                 "student exit affected remaining members")
+        group_a[0].restart()
+        wait_for(lambda: healthy_a() and healthy_b(), "student reconnect failed")
+        assert api(base, "/close", token, a)[0] == 200
+        assert api(base, "/join", body=ja)[0] == 404
+        assert api(base, "/teach", token, a)[0] == 404
+        wait_for(lambda: disconnected(group_a) and healthy_b(), "closing A did not revoke routes or affected B")
+        if tun:
+            assert not tcp_probe(group_a[0], ip_a, port_a)
+            assert tcp_probe(group_b[1], ip_b, port_b)
+        # Replay the previously issued teacher/student credentials in new processes.
+        for node in group_a:
+            node.stop()
+        replay = [Node(cleanup, directory, "replay-teacher", ta, True, topology),
+                  Node(cleanup, directory, "replay-student", sa[0], False, topology)]
+        replay_blocked = lambda: disconnected(replay) and all(node.gateway_disconnected() for node in replay)
+        wait_for(lambda: replay_blocked() and healthy_b(), "replayed credentials produced routes or gateway connections")
+        until = time.monotonic() + 15
+        while time.monotonic() < until:
+            assert replay_blocked() and healthy_b(), "old credentials reconnected or B became unhealthy"
+            time.sleep(0.5)
+        print("Closed course cannot reconnect using old credentials; the other course remains healthy.")
 
 
 if __name__ == "__main__":
-    test_course(sys.argv[1].rstrip("/"), Path(sys.argv[2]).read_text().strip(), "--protected" in sys.argv[3:])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("url")
+    parser.add_argument("token_file", type=Path)
+    parser.add_argument("--protected", action="store_true", help="protect both courses (B is always protected)")
+    parser.add_argument("--students", type=int, default=2, choices=range(2, 41), metavar="2..40")
+    parser.add_argument("--tun", action="store_true", help="use isolated Linux namespaces and local gateway")
+    args = parser.parse_args()
+    test_courses(args.url.rstrip("/"), args.token_file.read_text().strip(), args.students, args.protected, args.tun)

@@ -1,15 +1,17 @@
+import ipaddress
 import json
 import tempfile
 import threading
 import time
 import unittest
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from server.classroom import ApiError, Classroom, LOCKED_PREFIX, NETWORKS, PREFIX, Passwords, serve
+from server.classroom import ApiError, Classroom, LOCKED_PREFIX, NETWORKS, PREFIX, Passwords, allocate_cidr, serve
 
 TOKEN = "a" * 48
 RELAY = "tcp://relay.example.org:22020"
@@ -94,6 +96,59 @@ class ClassroomTest(unittest.TestCase):
         except HTTPError as error:
             with error:
                 return error.code, json.load(error)
+
+    def test_concurrent_courses_have_distinct_persistent_subnets(self):
+        def create(_):
+            status, body = self.request("POST", "/courses", token=TOKEN)
+            self.assertEqual(status, 200)
+            return body
+
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            courses = list(executor.map(create, range(8)))
+        cidrs = set()
+        for course in courses:
+            status, teacher = self.request("POST", "/teach", course, TOKEN)
+            self.assertEqual(status, 200)
+            status, student = self.request("POST", "/join", course)
+            self.assertEqual(status, 200)
+            self.assertEqual(teacher["cidr"], student["cidr"])
+            cidr = ipaddress.IPv4Network(teacher["cidr"])
+            self.assertEqual(cidr.prefixlen, 24)
+            self.assertNotIn(cidr, cidrs)
+            cidrs.add(cidr)
+            with closing(Passwords(self.password_path)) as restored:
+                self.assertEqual(Classroom(self.web, restored).access(course["code"], True)["cidr"], str(cidr))
+        self.assertEqual(len(cidrs), 8)
+        self.assertEqual(self.request("POST", "/close", courses[0], TOKEN), (200, {}))
+        self.assertEqual(self.request("POST", "/join", courses[0]), (404, {}))
+        for course in courses[1:]:
+            self.assertEqual(self.request("POST", "/join", course)[0], 200)
+
+    def test_allocation_skips_overlapping_networks_and_detects_exhaustion(self):
+        self.assertEqual(allocate_cidr([]), "10.200.0.0/24")
+        self.assertEqual(allocate_cidr([{"virtual_cidr": "10.200.0.0/23"}]), "10.200.2.0/24")
+        with self.assertRaises(ApiError) as error:
+            allocate_cidr([{"virtual_cidr": "10.200.0.0/16"}])
+        self.assertEqual(error.exception.status, 409)
+        with self.assertRaises(ApiError) as error:
+            allocate_cidr([{"virtual_cidr": "not-a-cidr"}])
+        self.assertEqual(error.exception.status, 502)
+
+    def test_40_students_can_join_concurrently(self):
+        password = "course-pass-40"
+        _, course = self.request("POST", "/courses/protected", {"password": password}, TOKEN)
+        join = {**course, "password": password}
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            results = list(executor.map(lambda _: self.request("POST", "/join", join), range(40)))
+        self.assertTrue(all(status == 200 for status, _ in results))
+        self.assertEqual(len({student["cidr"] for _, student in results}), 1)
+
+    def test_legacy_course_keeps_default_dhcp(self):
+        _, course = self.request("POST", "/courses", token=TOKEN)
+        network = self.web.networks[str(uuid.UUID(course["code"]))]
+        network.pop("virtual_cidr")
+        self.assertIsNone(self.request("POST", "/teach", course, TOKEN)[1]["cidr"])
+        self.assertIsNone(self.request("POST", "/join", course)[1]["cidr"])
 
     def test_teacher_creates_and_ends_course_student_only_needs_code(self):
         self.assertEqual(self.request("GET", "/courses", token=TOKEN), (200, {"courses": []}))
