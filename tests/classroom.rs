@@ -64,6 +64,24 @@ fn classroom_profiles_use_the_assigned_subnet_and_teacher_address() {
 }
 
 #[test]
+fn local_gateway_does_not_bind_a_physical_interface() {
+    for (relay, expected) in [
+        ("tcp://127.0.0.1:22020", false),
+        ("tcp://127.0.0.2:22020", false),
+        ("tcp://[::1]:22020", false),
+        ("tcp://localhost:22020", false),
+        (RELAY, true),
+        ("tcp://172.31.250.1:22020", true),
+    ] {
+        for teacher in [true, false] {
+            let file = access(relay, NETWORK, KEY).profile(teacher).unwrap();
+            let config = fs::read_to_string(file.path()).unwrap().parse::<toml::Table>().unwrap();
+            assert_eq!(config["flags"]["bind_device"].as_bool(), Some(expected));
+        }
+    }
+}
+
+#[test]
 fn classroom_rejects_unexpected_network_parameters() {
     for (relay, network, key) in [
         ("", NETWORK, KEY),

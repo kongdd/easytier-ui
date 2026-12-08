@@ -6,7 +6,7 @@ use crate::{
 use serde::Deserialize;
 use std::{
     io::{self, Write},
-    net::Ipv4Addr,
+    net::{IpAddr, Ipv4Addr},
 };
 use tempfile::NamedTempFile;
 use uuid::Uuid;
@@ -61,6 +61,8 @@ impl Access {
             [secure_mode]
             enabled = true
             [flags]
+            // A local test gateway must be reached through loopback, not a physical NIC.
+            bind_device = (!loopback_relay(&self.relay))
             disable_upnp = true
             disable_p2p = true
             disable_tcp_hole_punching = true
@@ -134,6 +136,15 @@ fn valid_relay(relay: &str) -> bool {
         }
     };
     valid_host && port.parse::<u16>().is_ok_and(|port| port != 0)
+}
+
+fn loopback_relay(relay: &str) -> bool {
+    let Some((host, _)) = relay.strip_prefix("tcp://").and_then(|s| s.rsplit_once(':')) else {
+        return false;
+    };
+    let host = host.trim_matches(['[', ']']);
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 fn invalid(message: &str) -> io::Error {

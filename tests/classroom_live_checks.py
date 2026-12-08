@@ -5,7 +5,7 @@ from contextlib import redirect_stdout
 from io import StringIO
 from unittest.mock import Mock
 
-from classroom_live import connected, diagnose_group, disconnected, wait_for, Node
+from classroom_live import bind_device_for_relay, connected, diagnose_group, disconnected, wait_for, Node
 
 
 class LiveChecks(unittest.TestCase):
@@ -22,6 +22,13 @@ class LiveChecks(unittest.TestCase):
                      "student": self.cidr.network_address + 2}
         for node in self.nodes:
             node.peers.return_value = self.view.copy()
+
+    def test_loopback_gateway_uses_loopback_routing(self):
+        for relay in ("tcp://127.0.0.1:22020", "tcp://127.0.0.2:22020",
+                      "tcp://[::1]:22020", "tcp://localhost:22020"):
+            self.assertFalse(bind_device_for_relay(relay))
+        for relay in ("tcp://172.31.250.1:22020", "tcp://relay.example.com:22020"):
+            self.assertTrue(bind_device_for_relay(relay))
 
     def test_valid_group(self):
         self.assertTrue(connected(self.nodes, self.cidr))

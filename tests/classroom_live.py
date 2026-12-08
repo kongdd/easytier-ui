@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 from urllib.error import HTTPError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 
@@ -91,6 +92,15 @@ class Topology:
         return ["ip", "netns", "exec", ns]
 
 
+def bind_device_for_relay(relay):
+    """Match desktop profiles: localhost uses normal loopback routing."""
+    host = urlsplit(relay).hostname
+    try:
+        return not ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return host != "localhost"
+
+
 class Node:
     def __init__(self, cleanup, directory, name, access, teacher, topology):
         self.name = name
@@ -126,6 +136,7 @@ class Node:
             {credential}
             [flags]
             no_tun = {str(not topology).lower()}
+            bind_device = {str(bind_device_for_relay(access['relay'])).lower()}
             disable_upnp = true
             disable_p2p = true
             disable_tcp_hole_punching = true
