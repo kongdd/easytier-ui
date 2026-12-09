@@ -380,7 +380,9 @@ impl Session {
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
             theme::hint(ui, "课程网段");
-            ui.label(RichText::new(self.cidr.as_deref().unwrap_or("自动分配（旧课程）")).monospace());
+            ui.label(
+                RichText::new(self.cidr.as_deref().unwrap_or("自动分配（旧课程）")).monospace(),
+            );
             ui.separator();
             theme::hint(ui, "本机虚拟 IP");
             ui.label(RichText::new(address).monospace().color(color));
