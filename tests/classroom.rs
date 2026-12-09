@@ -114,6 +114,18 @@ fn classroom_api_requires_https_except_for_testing_on_loopback() {
 }
 
 #[test]
+fn classroom_local_address_distinguishes_pending_assigned_and_conflict() {
+    assert_eq!(local_address(None), LocalAddress::Unknown);
+    let mut view = Snapshot { peers: vec![peer("local", "-", "Local")] };
+    assert_eq!(local_address(Some(&view)), LocalAddress::Unassigned);
+    view.peers[0] = peer("local", "10.200.1.2", "Local");
+    let ip = Ipv4Addr::new(10, 200, 1, 2);
+    assert_eq!(local_address(Some(&view)), LocalAddress::Assigned(ip));
+    view.peers.push(peer("other", "10.200.1.2", "relay(2)"));
+    assert_eq!(local_address(Some(&view)), LocalAddress::Conflict(ip));
+}
+
+#[test]
 fn roster_requires_a_teacher_for_students_and_ignores_invalid_or_unroutable_peers() {
     let view = Snapshot {
         peers: vec![
@@ -128,6 +140,7 @@ fn roster_requires_a_teacher_for_students_and_ignores_invalid_or_unroutable_peer
     let rows = roster(&view, true).unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].0, Member::Student("abcd1234"));
+    assert_eq!(rows[0].1.peer_ip(), Ipv4Addr::new(10, 0, 0, 2));
     assert_eq!(Some(rows[0].1), Targets::for_peer(&view, &view.peers[1]));
 
     let mut view = view;

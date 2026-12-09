@@ -30,7 +30,7 @@ pub struct Access {
     network: String,
     relay: String,
     key: String,
-    cidr: Option<String>,
+    pub cidr: Option<String>,
 }
 
 impl Access {
@@ -104,6 +104,23 @@ fn valid_code(code: &str) -> bool {
 
 fn lower_hex(b: u8) -> bool {
     b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalAddress {
+    Unknown,
+    Unassigned,
+    Assigned(Ipv4Addr),
+    Conflict(Ipv4Addr),
+}
+
+/// Use only a fresh snapshot; an address conflict is visible but not usable.
+pub fn local_address(view: Option<&Snapshot>) -> LocalAddress {
+    let Some(view) = view else { return LocalAddress::Unknown };
+    if let Some(ip) = view.local_ipv4_conflict() {
+        return LocalAddress::Conflict(ip);
+    }
+    local_ip(view).map_or(LocalAddress::Unassigned, LocalAddress::Assigned)
 }
 
 /// Students enter only when a classroom teacher is reachable. Never list the local device or relay.

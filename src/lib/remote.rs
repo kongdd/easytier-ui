@@ -50,6 +50,10 @@ impl Targets {
         (!peer.is_local() && view.has_route_to(peer_ip)).then_some(Self { local, peer: peer_ip })
     }
 
+    pub fn peer_ip(self) -> Ipv4Addr {
+        self.peer
+    }
+
     pub fn invitation(self) -> String {
         format!(
             "邀请你通过 RustDesk 控制我的桌面。请先加入同一 EasyTier 网络，再在 RustDesk 输入 {}；我会在本机确认。\nCLI：rustdesk {} --request-approval",
