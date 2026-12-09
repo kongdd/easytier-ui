@@ -1,6 +1,6 @@
 use super::{connection_poll_delay, theme};
 use easytier_ui::{
-    classroom::{self, Access, Member, api::Client},
+    classroom::{self, Access, LocalAddress, Member, api::Client},
     connection::{Connection, Status},
     remote::Targets,
 };
@@ -29,6 +29,7 @@ struct Form {
 struct Session {
     course: String,
     teacher: bool,
+    cidr: Option<String>,
     _profile: NamedTempFile,
 }
 
@@ -159,7 +160,12 @@ impl Panel {
             Reply::Access(access, teacher) => {
                 let profile = access.profile(teacher)?;
                 connection.connect(profile.path(), "")?;
-                self.session = Some(Session { course: access.code, teacher, _profile: profile });
+                self.session = Some(Session {
+                    course: access.code,
+                    teacher,
+                    cidr: access.cidr,
+                    _profile: profile,
+                });
             }
             Reply::Closed(code) => {
                 if let Some(courses) = &mut self.form.courses {
@@ -348,10 +354,9 @@ impl Session {
         if self.teacher && ui.button("复制课程号").clicked() {
             ui.ctx().copy_text(self.course.clone());
         }
-        let rows = connection
-            .snapshot()
-            .filter(|_| !connection.refresh_failed())
-            .and_then(|view| classroom::roster(view, self.teacher));
+        let view = connection.snapshot().filter(|_| !connection.refresh_failed());
+        self.show_addresses(ui, classroom::local_address(view));
+        let rows = view.and_then(|view| classroom::roster(view, self.teacher));
         let Some(rows) = rows else {
             let hint = match connection.status() {
                 Status::Authorizing => "请授权启动 EasyTier 特权助手。",
@@ -363,6 +368,25 @@ impl Session {
             return (leave, None);
         };
         (leave, show_roster(ui, &rows))
+    }
+
+    fn show_addresses(&self, ui: &mut egui::Ui, local: LocalAddress) {
+        let (address, color) = match local {
+            LocalAddress::Unknown => ("尚未读取".into(), theme::MUTED),
+            LocalAddress::Unassigned => ("尚未分配".into(), theme::MUTED),
+            LocalAddress::Assigned(ip) => (ip.to_string(), theme::BLUE),
+            LocalAddress::Conflict(ip) => (format!("{ip}（地址冲突）"), theme::WARNING),
+        };
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            theme::hint(ui, "课程网段");
+            ui.label(
+                RichText::new(self.cidr.as_deref().unwrap_or("自动分配（旧课程）")).monospace(),
+            );
+            ui.separator();
+            theme::hint(ui, "本机虚拟 IP");
+            ui.label(RichText::new(address).monospace().color(color));
+        });
     }
 }
 
@@ -389,14 +413,14 @@ fn show_roster(ui: &mut egui::Ui, rows: &[(Member<'_>, Targets)]) -> Option<Targ
     let mut target = None;
     for &(member, route) in rows {
         ui.separator();
-        if roster_row(ui, member) {
+        if roster_row(ui, member, route) {
             target = Some(route);
         }
     }
     target
 }
 
-fn roster_row(ui: &mut egui::Ui, member: Member<'_>) -> bool {
+fn roster_row(ui: &mut egui::Ui, member: Member<'_>, route: Targets) -> bool {
     let label = match member {
         Member::Teacher => "教师".into(),
         Member::Student(id) => format!("学生 · {id}"),
@@ -406,6 +430,7 @@ fn roster_row(ui: &mut egui::Ui, member: Member<'_>) -> bool {
         egui::Layout::right_to_left(egui::Align::Center),
         |ui| {
             let assist = ui.button("远程协助").clicked();
+            ui.label(RichText::new(route.peer_ip().to_string()).monospace().color(theme::BLUE));
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.add(egui::Label::new(RichText::new(&label).size(14.0)).truncate())
                     .on_hover_text(label);

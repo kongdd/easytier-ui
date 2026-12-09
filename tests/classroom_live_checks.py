@@ -5,7 +5,8 @@ from contextlib import redirect_stdout
 from io import StringIO
 from unittest.mock import Mock, patch
 
-from classroom_live import bind_device_for_relay, connected, diagnose_group, disconnected, tcp_probe, wait_for, Node
+from classroom_live import (bind_device_for_relay, connected, diagnose_group, disconnected,
+                            reserve_rpc_address, startup_error, tcp_probe, wait_for, Node)
 
 
 class LiveChecks(unittest.TestCase):
@@ -44,6 +45,17 @@ class LiveChecks(unittest.TestCase):
                         tcp_probe(self.student, self.view["teacher"], 12345)
                 else:
                     self.assertIs(tcp_probe(self.student, self.view["teacher"], 12345), expected)
+
+    def test_distinct_rpc_ports(self):
+        used = set()
+        addresses = [reserve_rpc_address(used) for _ in range(46)]
+        self.assertEqual(len(set(addresses)), 46)
+
+    def test_core_error_diagnostics_do_not_leak_raw_logs(self):
+        self.assertEqual(startup_error("Address already in use: private-data"),
+                         "address already in use")
+        self.assertEqual(startup_error("unknown error with private-data"),
+                         "unclassified core error")
 
     def test_valid_group(self):
         self.assertTrue(connected(self.nodes, self.cidr))

@@ -101,8 +101,30 @@ def bind_device_for_relay(relay):
         return host != "localhost"
 
 
+def reserve_rpc_address(used):
+    # Do not hand out the same port to two cores during concurrent startup.
+    for _ in range(128):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        if port not in used:
+            used.add(port)
+            return f"127.0.0.1:{port}"
+    raise RuntimeError("could not allocate a distinct test RPC port")
+
+
+def startup_error(log):
+    # Never print raw core logs: they may contain credentials.
+    text = log.lower()
+    for message in ("address already in use", "resource temporarily unavailable",
+                    "too many open files", "cannot allocate memory", "permission denied"):
+        if message in text:
+            return message
+    return "unclassified core error"
+
+
 class Node:
-    def __init__(self, cleanup, directory, name, access, teacher, topology):
+    def __init__(self, cleanup, directory, name, access, teacher, topology, rpc_ports):
         self.name = name
         self.teacher = teacher
         self.prefix = topology.node() if topology else []
@@ -110,9 +132,7 @@ class Node:
             # RPC sockets are private to each namespace.
             self.address = "127.0.0.1:15888"
         else:
-            with socket.socket() as sock:
-                sock.bind(("127.0.0.1", 0))
-                self.address = f"127.0.0.1:{sock.getsockname()[1]}"
+            self.address = reserve_rpc_address(rpc_ports)
         file = directory / f"{name}.toml"
         cidr = ipaddress.IPv4Network(access["cidr"])
         ipv4 = f"ipv4 = \"{cidr.network_address + 1}/24\"" if teacher else ""
@@ -146,13 +166,16 @@ class Node:
         file.chmod(0o600)
         self.command = self.prefix + ["easytier-core", "-c", str(file), "-r", self.address]
         self.directory = directory
+        self.log = directory / f"{name}.log"
         self.rpc_error = None
         self.process = self.start()
         cleanup.callback(self.stop)
 
     def start(self):
-        return subprocess.Popen(self.command, cwd=self.directory,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with self.log.open("wb") as log:
+            self.log.chmod(0o600)
+            return subprocess.Popen(self.command, cwd=self.directory,
+                                    stdout=log, stderr=subprocess.STDOUT)
 
     def stop(self):
         stop(self.process)
@@ -163,7 +186,8 @@ class Node:
 
     def rows(self):
         if self.process.poll() is not None:
-            raise AssertionError(f"{self.name}: easytier-core exited ({self.process.returncode})")
+            reason = startup_error(self.log.read_text(errors="replace"))
+            raise AssertionError(f"{self.name}: easytier-core exited ({self.process.returncode}): {reason}")
         try:
             output = subprocess.check_output(
                 self.prefix + ["easytier-cli", "-p", self.address, "-o", "json", "peer", "list"],
@@ -337,6 +361,7 @@ def test_courses(base, token, count, protected, tun):
     with tempfile.TemporaryDirectory(prefix="classroom-live-") as directory, ExitStack() as cleanup:
         directory = Path(directory)
         topology = Topology(cleanup) if tun else None
+        rpc_ports = set()
         a, ta, ja = create_course(base, token, protected, cleanup)
         b, tb, jb = create_course(base, token, True, cleanup)
         assert a != b and ta["network"] != tb["network"]
@@ -350,7 +375,7 @@ def test_courses(base, token, count, protected, tun):
             assert ta["relay"] == tb["relay"] == "tcp://172.31.250.1:22020", "--tun requires the dedicated local gateway URL"
         sa, sb = students(base, ja, ta, count), students(base, jb, tb, 2)
         # Students in A start before the teacher; DHCP must converge when the teacher appears.
-        group_a = [Node(cleanup, directory, f"a-student-{i}", access, False, topology)
+        group_a = [Node(cleanup, directory, f"a-student-{i}", access, False, topology, rpc_ports)
                    for i, access in enumerate(sa)]
         # EasyTier reconciles DHCP conflicts at randomized 5–10 s intervals.
         # A 40-node cold start can require several rounds; keep the exact same
@@ -358,9 +383,9 @@ def test_courses(base, token, count, protected, tun):
         convergence_timeout = 180 if count >= 20 else 60
         wait_for(lambda: connected(group_a, ca), "students did not obtain unique in-course IPs",
                  timeout=convergence_timeout, diagnose=lambda: diagnose_group(group_a, ca))
-        group_a.append(Node(cleanup, directory, "a-teacher", ta, True, topology))
-        group_b = [Node(cleanup, directory, "b-teacher", tb, True, topology)]
-        group_b += [Node(cleanup, directory, f"b-student-{i}", access, False, topology)
+        group_a.append(Node(cleanup, directory, "a-teacher", ta, True, topology, rpc_ports))
+        group_b = [Node(cleanup, directory, "b-teacher", tb, True, topology, rpc_ports)]
+        group_b += [Node(cleanup, directory, f"b-student-{i}", access, False, topology, rpc_ports)
                     for i, access in enumerate(sb)]
         names_a, names_b = ([node.name for node in group] for group in (group_a, group_b))
         healthy_a = lambda: connected(group_a, ca, names_b)
@@ -401,8 +426,8 @@ def test_courses(base, token, count, protected, tun):
         # Replay the previously issued teacher/student credentials in new processes.
         for node in group_a:
             node.stop()
-        replay = [Node(cleanup, directory, "replay-teacher", ta, True, topology),
-                  Node(cleanup, directory, "replay-student", sa[0], False, topology)]
+        replay = [Node(cleanup, directory, "replay-teacher", ta, True, topology, rpc_ports),
+                  Node(cleanup, directory, "replay-student", sa[0], False, topology, rpc_ports)]
         replay_blocked = lambda: disconnected(replay) and all(node.gateway_disconnected() for node in replay)
         wait_for(lambda: replay_blocked() and healthy_b(), "replayed credentials produced routes or gateway connections")
         until = time.monotonic() + 15
