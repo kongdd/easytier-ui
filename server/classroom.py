@@ -283,22 +283,31 @@ class Handler(BaseHTTPRequestHandler):
     def dispatch(self):
         route = (self.command, self.path)
         auth = self.headers.get("Authorization", "")
-        body = self.read_body() if route in BODY_ROUTES else {}
         app, accounts = self.server.classroom, self.server.accounts
+        public = route in (("POST", "/join"), ("POST", "/status"), ("POST", "/account/login"))
+        # Reject missing or invalid authorization before reading protected request bodies.
+        legacy = self.server.teacher_auth and hmac.compare_digest(auth.encode(), self.server.teacher_auth)
+        user = None
+        if not public and (not legacy or self.path.startswith("/account/")):
+            with app.lock:
+                if accounts is None:
+                    raise ApiError(401)
+                user = accounts.authenticate(auth)
+        body = self.read_body() if route in BODY_ROUTES else {}
         with app.lock:
+            # Recheck after body read: account state can change while a request is in flight.
+            if user is not None:
+                user = accounts.authenticate(auth)
             if self.path.startswith("/account/"):
                 if accounts is None:
                     raise ApiError(404)
                 return account_route(app, accounts, route, body, auth)
-            if route in (("POST", "/join"), ("POST", "/status")):
+            if public:
                 return self.route(app, route, body)
-            if self.server.teacher_auth and hmac.compare_digest(auth.encode(), self.server.teacher_auth):
+            if legacy:
                 if accounts and route == ("POST", "/close"):
                     return accounts.close_course(app, body.get("code"))
                 return self.route(app, route, body)
-            if accounts is None:
-                raise ApiError(401)
-            user = accounts.authenticate(auth)
             return self.owned_route(app, accounts, user, route, body)
 
     def owned_route(self, app, accounts, user, route, body):
