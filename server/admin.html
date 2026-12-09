@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EasyTier 课堂管理</title>
+<style>
+:root{color-scheme:light dark;font:15px system-ui,sans-serif}
+body{max-width:1200px;margin:32px auto;padding:0 20px}
+header{display:flex;align-items:center;justify-content:space-between}
+h1{font-size:24px}h2{font-size:18px}section{margin:24px 0}
+form{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:12px 0}
+input,select,button{font:inherit;padding:7px 10px;border:1px solid #8887;border-radius:6px}
+[hidden]{display:none!important}
+button{cursor:pointer}table{width:100%;border-collapse:collapse}
+th,td{text-align:left;padding:10px;border-bottom:1px solid #8885;overflow-wrap:anywhere}
+.tabs{display:flex;gap:8px;flex-wrap:wrap;margin:16px 0}
+.tabs button[aria-selected=true]{background:#2459b5;color:white}
+.stats{display:flex;gap:18px;flex-wrap:wrap;margin:12px 0}
+.stats div{border:1px solid #8885;padding:12px 18px;border-radius:8px;min-width:110px}
+.stats strong{display:block;font-size:24px}
+.tablewrap{overflow-x:auto}
+.actions{display:flex;gap:6px;flex-wrap:wrap}
+.muted{opacity:.7;font-size:13px}
+#message{min-height:1.5em;color:#b45e12}code{font-size:13px}
+</style>
+<script src="/account/admin.js" defer></script>
+</head>
+<body>
+<header><h1>EasyTier 课堂管理</h1><div id="identity"></div><button id="logout" hidden>退出登录</button></header>
+<p id="message" role="status"></p>
+<form id="login"><input name="username" placeholder="账号" aria-label="账号" autocomplete="username" required>
+<input name="password" type="password" placeholder="密码" aria-label="密码" autocomplete="current-password" required>
+<button>登录</button></form>
+<main id="dashboard" hidden>
+<nav class="tabs" aria-label="管理功能"><button data-page="coursesSection" aria-selected="true">课程管理</button><button data-page="usersSection" aria-selected="false">用户管理</button><button data-page="networksSection" aria-selected="false">网络分配</button></nav>
+<section id="usersSection" hidden>
+<h2>用户管理</h2>
+<form id="userForm">
+<input name="username" placeholder="用户名" required>
+<input name="password" type="password" autocomplete="new-password" placeholder="新用户密码 / 重置密码">
+<select name="role"><option value="student">学生</option><option value="teacher">教师</option><option value="admin">管理员</option></select>
+<label><input name="enabled" type="checkbox" checked>启用</label>
+<button>保存用户</button><button type="reset">清空</button>
+</form>
+<table><thead><tr><th>用户名</th><th>类别</th><th>状态</th><th>操作</th></tr></thead><tbody id="users"></tbody></table>
+</section>
+<section id="networksSection" hidden>
+<h2>账户类别与默认网络</h2>
+<p>只显示 EasyTier Web 中已配置的安全网关网络，不包含课程网络。</p>
+<div id="networks"></div>
+</section>
+<section id="coursesSection">
+<h2>课程管理</h2>
+<div class="stats"><div>进行中<strong id="activeCount">0</strong></div><div>最近结束<strong id="historyCount">0</strong></div></div>
+<form id="courseForm"><input name="title" maxlength="80" placeholder="课程名称" required><input name="password" type="password" autocomplete="new-password" placeholder="课程密码（可选）"><button>创建课程</button><button id="refresh" type="button">刷新</button></form>
+<div class="tablewrap"><table><thead><tr><th>课程名称 / 课程号</th><th>教师</th><th>网段</th><th>创建时间</th><th>操作</th></tr></thead><tbody id="courses"></tbody></table></div>
+<section id="membersSection" hidden><h2 id="membersTitle">在线成员</h2><p class="muted">仅统计网关当前观测到的学生节点，不代表实际人数或出勤；不统计不可见的纯 P2P 节点。</p>
+<div class="tablewrap"><table><thead><tr><th>节点名</th><th>虚拟 IP</th></tr></thead><tbody id="members"></tbody></table></div>
+<button id="refreshMembers">刷新成员</button><button id="hideMembers">关闭</button></section>
+<h2>历史课程（最近 200 条）</h2><div class="tablewrap"><table><thead><tr><th>课程名称 / 课程号</th><th>教师</th><th>网段</th><th>创建时间</th><th>结束时间</th></tr></thead><tbody id="history"></tbody></table></div>
+</section>
+</main>
+</body>
+</html>
