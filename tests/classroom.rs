@@ -82,6 +82,26 @@ fn local_gateway_does_not_bind_a_physical_interface() {
 }
 
 #[test]
+fn classroom_p2p_prefers_teacher_connections_and_keeps_relay() {
+    let mut access = access(RELAY, NETWORK, KEY);
+    for p2p in [false, true] {
+        access.p2p = p2p;
+        for teacher in [false, true] {
+            let file = access.profile(teacher).unwrap();
+            let config = fs::read_to_string(file.path()).unwrap().parse::<toml::Table>().unwrap();
+            let flags = &config["flags"];
+            assert_eq!(flags["disable_p2p"].as_bool(), Some(!p2p));
+            assert_eq!(flags["disable_tcp_hole_punching"].as_bool(), Some(!p2p));
+            assert_eq!(flags["disable_udp_hole_punching"].as_bool(), Some(!p2p));
+            assert_eq!(flags["p2p_only"].as_bool(), Some(false));
+            assert_eq!(flags["need_p2p"].as_bool(), Some(p2p && teacher));
+            assert_eq!(flags["lazy_p2p"].as_bool(), Some(p2p && !teacher));
+            assert_eq!(config["listeners"].as_array().unwrap().len(), if p2p { 2 } else { 0 });
+        }
+    }
+}
+
+#[test]
 fn classroom_rejects_unexpected_network_parameters() {
     for (relay, network, key) in [
         ("", NETWORK, KEY),

@@ -124,6 +124,18 @@ class ClassroomTest(unittest.TestCase):
         for course in courses[1:]:
             self.assertEqual(self.request("POST", "/join", course)[0], 200)
 
+    def test_p2p_capability_and_read_only_course_status(self):
+        _, course = self.request("POST", "/courses/protected", {"password": "course-pass"}, TOKEN)
+        self.assertEqual(self.request("POST", "/status", course), (200, {"active": True}))
+        self.assertEqual(self.request("POST", "/status", {"code": "bad"}), (400, {}))
+        self.assertEqual(self.request("POST", "/join", course), (403, {}))
+        _, teacher = self.request("POST", "/teach", course, TOKEN)
+        _, student = self.request("POST", "/join", {**course, "password": "course-pass"})
+        self.assertTrue(teacher["p2p"])
+        self.assertTrue(student["p2p"])
+        self.assertEqual(self.request("POST", "/close", course, TOKEN), (200, {}))
+        self.assertEqual(self.request("POST", "/status", course), (200, {"active": False}))
+
     def test_allocation_skips_overlapping_networks_and_detects_exhaustion(self):
         self.assertEqual(allocate_cidr([]), "10.200.0.0/24")
         self.assertEqual(allocate_cidr([{"virtual_cidr": "10.200.0.0/23"}]), "10.200.2.0/24")

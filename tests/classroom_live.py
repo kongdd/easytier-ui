@@ -124,7 +124,7 @@ def startup_error(log):
 
 
 class Node:
-    def __init__(self, cleanup, directory, name, access, teacher, topology, rpc_ports):
+    def __init__(self, cleanup, directory, name, access, teacher, topology, rpc_ports, p2p=False):
         self.name = name
         self.teacher = teacher
         self.prefix = topology.node() if topology else []
@@ -139,11 +139,14 @@ class Node:
         dhcp = "false" if teacher else json.dumps(str(cidr))
         secret = f'network_secret = {json.dumps(access["key"])}' if teacher else ""
         credential = "" if teacher else f'local_private_key = {json.dumps(access["key"])}'
+        if p2p:
+            assert access["p2p"], "server does not advertise managed P2P"
+        listeners = ["tcp://0.0.0.0:0", "udp://0.0.0.0:0"] if p2p else []
         file.write_text(f'''
             hostname = {json.dumps(name)}
             dhcp = {dhcp}
             {ipv4}
-            listeners = []
+            listeners = {json.dumps(listeners)}
             stun_servers = []
             tcp_stun_servers = []
             [network_identity]
@@ -158,9 +161,12 @@ class Node:
             no_tun = {str(not topology).lower()}
             bind_device = {str(bind_device_for_relay(access['relay'])).lower()}
             disable_upnp = true
-            disable_p2p = true
-            disable_tcp_hole_punching = true
-            disable_udp_hole_punching = true
+            disable_p2p = {str(not p2p).lower()}
+            disable_tcp_hole_punching = {str(not p2p).lower()}
+            disable_udp_hole_punching = {str(not p2p).lower()}
+            p2p_only = false
+            need_p2p = {str(p2p and teacher).lower()}
+            lazy_p2p = {str(p2p and not teacher).lower()}
             relay_network_whitelist = ""
         ''')
         file.chmod(0o600)
@@ -356,11 +362,39 @@ def tcp_server(node, address, cleanup):
     return int(line.strip())
 
 
-def test_courses(base, token, count, protected, tun):
+def route_cost(node, peer):
+    rows = node.rows()
+    if rows is None:
+        return None
+    matches = [row["cost"] for row in rows if row["hostname"] == peer.name]
+    return matches[0] if len(matches) == 1 else None
+
+
+def direct_pair(student, teacher):
+    return route_cost(student, teacher) == route_cost(teacher, student) == "p2p"
+
+
+def relay_pair(student, teacher):
+    return all((route_cost(a, b) or "").startswith("relay(")
+               for a, b in ((student, teacher), (teacher, student)))
+
+
+def block_direct(node):
+    # Keep the gateway reachable, but block peer-to-peer underlay packets.
+    # These rules are confined to a disposable test network namespace.
+    for chain, direction in (("INPUT", "-s"), ("OUTPUT", "-d")):
+        subprocess.run(node.prefix + ["iptables", "-I", chain, "1", direction,
+                                     "172.31.250.0/24", "-j", "REJECT"], check=True, timeout=10)
+        subprocess.run(node.prefix + ["iptables", "-I", chain, "1", direction,
+                                     "172.31.250.1/32", "-j", "ACCEPT"], check=True, timeout=10)
+
+
+def test_courses(base, token, count, protected, tun, p2p=False):
     assert api(base, "/courses")[0] == 401
     with tempfile.TemporaryDirectory(prefix="classroom-live-") as directory, ExitStack() as cleanup:
         directory = Path(directory)
         topology = Topology(cleanup) if tun else None
+        assert not p2p or tun, "P2P test requires distinct Linux network namespaces"
         rpc_ports = set()
         a, ta, ja = create_course(base, token, protected, cleanup)
         b, tb, jb = create_course(base, token, True, cleanup)
@@ -375,7 +409,7 @@ def test_courses(base, token, count, protected, tun):
             assert ta["relay"] == tb["relay"] == "tcp://172.31.250.1:22020", "--tun requires the dedicated local gateway URL"
         sa, sb = students(base, ja, ta, count), students(base, jb, tb, 2)
         # Students in A start before the teacher; DHCP must converge when the teacher appears.
-        group_a = [Node(cleanup, directory, f"a-student-{i}", access, False, topology, rpc_ports)
+        group_a = [Node(cleanup, directory, f"a-student-{i}", access, False, topology, rpc_ports, p2p)
                    for i, access in enumerate(sa)]
         # EasyTier reconciles DHCP conflicts at randomized 5–10 s intervals.
         # A 40-node cold start can require several rounds; keep the exact same
@@ -383,9 +417,9 @@ def test_courses(base, token, count, protected, tun):
         convergence_timeout = 180 if count >= 20 else 60
         wait_for(lambda: connected(group_a, ca), "students did not obtain unique in-course IPs",
                  timeout=convergence_timeout, diagnose=lambda: diagnose_group(group_a, ca))
-        group_a.append(Node(cleanup, directory, "a-teacher", ta, True, topology, rpc_ports))
-        group_b = [Node(cleanup, directory, "b-teacher", tb, True, topology, rpc_ports)]
-        group_b += [Node(cleanup, directory, f"b-student-{i}", access, False, topology, rpc_ports)
+        group_a.append(Node(cleanup, directory, "a-teacher", ta, True, topology, rpc_ports, p2p))
+        group_b = [Node(cleanup, directory, "b-teacher", tb, True, topology, rpc_ports, p2p)]
+        group_b += [Node(cleanup, directory, f"b-student-{i}", access, False, topology, rpc_ports, p2p)
                     for i, access in enumerate(sb)]
         names_a, names_b = ([node.name for node in group] for group in (group_a, group_b))
         healthy_a = lambda: connected(group_a, ca, names_b)
@@ -406,6 +440,19 @@ def test_courses(base, token, count, protected, tun):
             assert tcp_probe(group_a[0], ip_a, port_a)
             assert tcp_probe(group_b[1], ip_b, port_b)
             print("Actual TUN/TCP data plane: intra-course success, cross-course blocked.")
+            if p2p:
+                wait_for(lambda: all(direct_pair(node, group_a[-1]) for node in group_a[:-1]),
+                         "teacher and students did not establish P2P routes",
+                         timeout=convergence_timeout,
+                         diagnose=lambda: diagnose_group(group_a, ca))
+                assert all(tcp_probe(node, ip_a, port_a) for node in group_a[:-1])
+                print(f"P2P verified for {count} students by bidirectional route cost and TCP.")
+                block_direct(group_a[0])
+                wait_for(lambda: relay_pair(group_a[0], group_a[-1]),
+                         "blocked direct link did not fall back to relay",
+                         timeout=convergence_timeout)
+                assert tcp_probe(group_a[0], ip_a, port_a)
+                print("Blocked direct link falls back to gateway relay; TCP still works.")
         group_a[0].stop()
         wait_for(lambda: connected(group_a[1:], ca, names_b + [names_a[0]]) and healthy_b(),
                  "student exit affected remaining members", timeout=convergence_timeout)
@@ -418,16 +465,26 @@ def test_courses(base, token, count, protected, tun):
         assert api(base, "/close", token, a)[0] == 200
         assert api(base, "/join", body=ja)[0] == 404
         assert api(base, "/teach", token, a)[0] == 404
-        wait_for(lambda: disconnected(group_a) and healthy_b(), "closing A did not revoke routes or affected B",
-                 timeout=convergence_timeout)
+        assert api(base, "/status", body=a) == (200, {"active": False})
+        assert api(base, "/status", body=b) == (200, {"active": True})
+        if p2p:
+            # A raw Core can keep its direct links. Model the managed client's
+            # stop-on-inactive behavior here; the Rust lease policy has its own tests.
+            for node in group_a:
+                node.stop()
+            assert all(node.process.poll() is not None for node in group_a)
+            assert healthy_b(), "closing A affected B"
+        else:
+            wait_for(lambda: disconnected(group_a) and healthy_b(), "closing A did not revoke routes or affected B",
+                     timeout=convergence_timeout)
         if tun:
             assert not tcp_probe(group_a[0], ip_a, port_a)
             assert tcp_probe(group_b[1], ip_b, port_b)
         # Replay the previously issued teacher/student credentials in new processes.
         for node in group_a:
             node.stop()
-        replay = [Node(cleanup, directory, "replay-teacher", ta, True, topology, rpc_ports),
-                  Node(cleanup, directory, "replay-student", sa[0], False, topology, rpc_ports)]
+        replay = [Node(cleanup, directory, "replay-teacher", ta, True, topology, rpc_ports, p2p),
+                  Node(cleanup, directory, "replay-student", sa[0], False, topology, rpc_ports, p2p)]
         replay_blocked = lambda: disconnected(replay) and all(node.gateway_disconnected() for node in replay)
         wait_for(lambda: replay_blocked() and healthy_b(), "replayed credentials produced routes or gateway connections")
         until = time.monotonic() + 15
@@ -444,5 +501,7 @@ if __name__ == "__main__":
     parser.add_argument("--protected", action="store_true", help="protect both courses (B is always protected)")
     parser.add_argument("--students", type=int, default=2, choices=range(2, 41), metavar="2..40")
     parser.add_argument("--tun", action="store_true", help="use isolated Linux namespaces and local gateway")
+    parser.add_argument("--p2p", action="store_true", help="verify native direct links and relay fallback")
     args = parser.parse_args()
-    test_courses(args.url.rstrip("/"), args.token_file.read_text().strip(), args.students, args.protected, args.tun)
+    test_courses(args.url.rstrip("/"), args.token_file.read_text().strip(), args.students,
+                 args.protected, args.tun, args.p2p)

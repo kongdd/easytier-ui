@@ -23,7 +23,7 @@ TTL = 24 * 60 * 60
 COURSE_POOL = ipaddress.IPv4Network("10.200.0.0/16")
 MAX_BODY = 4096
 MAX_WEB_BODY = 2 * 1024 * 1024
-BODY_ROUTES = {("POST", path) for path in ("/courses/protected", "/teach", "/join", "/close")}
+BODY_ROUTES = {("POST", path) for path in ("/courses/protected", "/teach", "/join", "/close", "/status")}
 
 
 class ApiError(Exception):
@@ -240,8 +240,19 @@ class Classroom:
             "network": name,
             "relay": network["peer_urls"][0],
             "cidr": classroom_cidr(network),
+            "p2p": network.get("virtual_cidr") is not None,
             "key": network["network_secret"] if teacher else self.credential(path),
         }
+
+    def status(self, code):
+        # Read-only: /join already distinguishes incorrect password from missing course.
+        try:
+            self.network(code)
+        except ApiError as error:
+            if error.status == 404:
+                return {"active": False}
+            raise
+        return {"active": True}
 
     def close(self, code):
         path, network = self.network(code)
@@ -270,7 +281,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def dispatch(self):
         route = (self.command, self.path)
-        if route != ("POST", "/join") and not hmac.compare_digest(
+        if route not in (("POST", "/join"), ("POST", "/status")) and not hmac.compare_digest(
             self.headers.get("Authorization", "").encode(), self.server.teacher_auth
         ):
             raise ApiError(401)
@@ -293,6 +304,8 @@ class Handler(BaseHTTPRequestHandler):
             case ("POST", "/join"):
                 password = password_text(body.get("password", ""))
                 return app.access(code, teacher=False, password=password)
+            case ("POST", "/status"):
+                return app.status(code)
             case ("POST", "/close"):
                 return app.close(code)
             case _:

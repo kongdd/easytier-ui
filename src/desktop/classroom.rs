@@ -1,11 +1,14 @@
 use super::{connection_poll_delay, theme};
 use easytier_ui::{
-    classroom::{self, Access, LocalAddress, Member, api::Client},
+    classroom::{
+        self, Access, LocalAddress, Member,
+        api::{Client, Lease},
+    },
     connection::{Connection, Status},
     remote::Targets,
 };
 use eframe::egui::{self, RichText};
-use std::{io, path::PathBuf, sync::mpsc, thread};
+use std::{io, path::PathBuf, sync::mpsc, thread, time::Instant};
 use tempfile::NamedTempFile;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -30,6 +33,7 @@ struct Session {
     course: String,
     teacher: bool,
     cidr: Option<String>,
+    lease: Option<Lease>,
     _profile: NamedTempFile,
 }
 
@@ -84,6 +88,7 @@ impl Panel {
             self.error = Some(err.to_string());
         }
         self.poll_request(connection);
+        self.poll_lease(context, connection);
         if let Some(delay) = connection_poll_delay(connection.status()) {
             context.request_repaint_after(delay);
         }
@@ -164,6 +169,7 @@ impl Panel {
                     course: access.code,
                     teacher,
                     cidr: access.cidr,
+                    lease: access.p2p.then(|| Lease::new(Instant::now())),
                     _profile: profile,
                 });
             }
@@ -177,6 +183,16 @@ impl Panel {
             }
         }
         Ok(())
+    }
+
+    fn poll_lease(&mut self, context: &egui::Context, connection: &mut Connection) {
+        let Some(session) = &mut self.session else { return };
+        let Some(lease) = &mut session.lease else { return };
+        let context = context.clone();
+        if let Err(err) = lease.poll(&self.config, &session.course, move || context.request_repaint()) {
+            self.disconnect(connection);
+            self.error = Some(err.to_string());
+        }
     }
 
     fn disconnect(&mut self, connection: &mut Connection) {
@@ -345,6 +361,9 @@ impl Session {
             .horizontal(|ui| {
                 theme::title(ui, "课堂");
                 theme::status(ui, if self.teacher { "教师" } else { "学生" }, theme::BLUE);
+                if self.lease.is_some() {
+                    theme::status(ui, "P2P 优先", theme::BLUE);
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.button(if self.teacher { "结束课程" } else { "退出课程" }).clicked()
                 })
@@ -398,7 +417,10 @@ fn empty_roster(ui: &mut egui::Ui, message: &str) {
     });
 }
 
-fn show_roster(ui: &mut egui::Ui, rows: &[(Member<'_>, Targets)]) -> Option<Targets> {
+fn show_roster(
+    ui: &mut egui::Ui,
+    rows: &[(Member<'_>, Targets, &easytier_ui::Peer)],
+) -> Option<Targets> {
     ui.add_space(8.0);
     ui.horizontal(|ui| {
         ui.label(RichText::new("在线成员").size(16.0).strong());
@@ -411,16 +433,16 @@ fn show_roster(ui: &mut egui::Ui, rows: &[(Member<'_>, Targets)]) -> Option<Targ
     theme::hint(ui, "远程协助需要对方在 RustDesk 中确认。");
     ui.add_space(4.0);
     let mut target = None;
-    for &(member, route) in rows {
+    for &(member, route, peer) in rows {
         ui.separator();
-        if roster_row(ui, member, route) {
+        if roster_row(ui, member, route, peer.is_relay()) {
             target = Some(route);
         }
     }
     target
 }
 
-fn roster_row(ui: &mut egui::Ui, member: Member<'_>, route: Targets) -> bool {
+fn roster_row(ui: &mut egui::Ui, member: Member<'_>, route: Targets, relay: bool) -> bool {
     let label = match member {
         Member::Teacher => "教师".into(),
         Member::Student(id) => format!("学生 · {id}"),
@@ -430,6 +452,7 @@ fn roster_row(ui: &mut egui::Ui, member: Member<'_>, route: Targets) -> bool {
         egui::Layout::right_to_left(egui::Align::Center),
         |ui| {
             let assist = ui.button("远程协助").clicked();
+            theme::hint(ui, if relay { "Relay" } else { "P2P" });
             ui.label(RichText::new(route.peer_ip().to_string()).monospace().color(theme::BLUE));
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.add(egui::Label::new(RichText::new(&label).size(14.0)).truncate())

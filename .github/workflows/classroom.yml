@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [tun, stress]
+        mode: [tun, stress, p2p]
     steps:
       - uses: actions/checkout@v5
       - name: Install pinned EasyTier 2.7.1
@@ -52,7 +52,7 @@ jobs:
             rm -rf "$work"
           }
           trap cleanup EXIT
-          if [[ "$TEST_MODE" == tun ]]; then
+          if [[ "$TEST_MODE" == tun || "$TEST_MODE" == p2p ]]; then
             gateway=tcp://172.31.250.1:22020
           else
             gateway=tcp://127.0.0.1:22020
@@ -75,7 +75,9 @@ jobs:
             sleep 1
           done
           if [[ "$ready" != true ]]; then echo 'Classroom or EasyTier Web did not become ready'; exit 1; fi
-          if [[ "$TEST_MODE" == tun ]]; then
+          if [[ "$TEST_MODE" == p2p ]]; then
+            sudo env "PATH=$PATH" python3 tests/classroom_live.py http://127.0.0.1:17452 "$work/token" --tun --p2p --protected --students 40
+          elif [[ "$TEST_MODE" == tun ]]; then
             sudo env "PATH=$PATH" python3 tests/classroom_live.py http://127.0.0.1:17452 "$work/token" --tun
           else
             python3 tests/classroom_live.py http://127.0.0.1:17452 "$work/token" --protected --students 40

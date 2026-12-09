@@ -1,7 +1,13 @@
 use super::{Access, invalid, valid_code};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::{fs, io, path::Path, time::Duration};
+use std::{
+    fs, io,
+    path::Path,
+    sync::mpsc::{self, Receiver, TryRecvError},
+    thread,
+    time::{Duration, Instant},
+};
 use ureq::{Agent, Error};
 use url::{Host, Url};
 
@@ -99,6 +105,16 @@ impl Client {
         Ok(access)
     }
 
+    pub fn active(&self, code: &str) -> io::Result<bool> {
+        #[derive(serde::Deserialize)]
+        struct CourseStatus {
+            active: bool,
+        }
+        checked_code(code)?;
+        let status: CourseStatus = self.request("/status", None, Some(json!({"code": code})))?;
+        Ok(status.active)
+    }
+
     pub fn close(&self, code: &str, token: &str) -> io::Result<()> {
         checked_code(code)?;
         let _: Value = self.request("/close", Some(token), Some(json!({"code": code})))?;
@@ -138,6 +154,66 @@ impl Client {
             .map_err(|err| service_error(path, err))
     }
 }
+
+const LEASE_CHECK: Duration = Duration::from_secs(10);
+const LEASE_TTL: Duration = Duration::from_secs(30);
+
+/// A direct connection can outlive its gateway. A managed client must stop
+/// its core when the classroom service closes the course or stops confirming it.
+pub struct Lease {
+    expires: Instant,
+    next: Instant,
+    pending: Option<(Instant, Receiver<io::Result<bool>>)>,
+}
+
+impl Lease {
+    pub fn new(now: Instant) -> Self {
+        Self { expires: now + LEASE_TTL, next: now, pending: None }
+    }
+
+    fn due(&mut self, now: Instant) -> io::Result<bool> {
+        if now >= self.expires {
+            return Err(io::Error::other("课堂状态验证超时，已断开课程"));
+        }
+        if let Some((started, pending)) = self.pending.take() {
+            match pending.try_recv() {
+                Ok(Ok(true)) => self.expires = started + LEASE_TTL,
+                Ok(Ok(false)) => return Err(io::Error::other("课程已结束")),
+                Ok(Err(_)) | Err(TryRecvError::Disconnected) => {}
+                Err(TryRecvError::Empty) => {
+                    self.pending = Some((started, pending));
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(now >= self.next)
+    }
+
+    pub fn poll(
+        &mut self,
+        path: &Path,
+        code: &str,
+        wake: impl FnOnce() + Send + 'static,
+    ) -> io::Result<()> {
+        let now = Instant::now();
+        if self.due(now)? {
+            let (send, receive) = mpsc::channel();
+            let path = path.to_owned();
+            let code = code.to_owned();
+            thread::spawn(move || {
+                let _ = send.send(Client::open(&path).and_then(|client| client.active(&code)));
+                wake();
+            });
+            self.pending = Some((now, receive));
+            self.next = now + LEASE_CHECK;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../tests/classroom_lease.rs"]
+mod tests;
 
 fn checked_code(code: &str) -> io::Result<()> {
     if !valid_code(code) {
