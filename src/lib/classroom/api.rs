@@ -193,10 +193,11 @@ impl Lease {
         &mut self,
         path: &Path,
         code: &str,
+        connection: &mut crate::connection::Connection,
         wake: impl FnOnce() + Send + 'static,
     ) -> io::Result<()> {
         let now = Instant::now();
-        if self.due(now)? {
+        if self.due(now).inspect_err(|_| connection.disconnect())? {
             let (send, receive) = mpsc::channel();
             let path = path.to_owned();
             let code = code.to_owned();

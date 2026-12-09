@@ -37,6 +37,11 @@ jobs:
           test -f "$bin/easytier-cli"
           chmod +x "$bin/easytier-core" "$bin/easytier-cli" "$bin/easytier-web"
           echo "$bin" >> "$GITHUB_PATH"
+      - uses: dtolnay/rust-toolchain@stable
+        if: matrix.mode == 'stress'
+      - name: Build managed-client acceptance
+        if: matrix.mode == 'stress'
+        run: cargo build --features gui --example classroom-managed
       - name: Local real-gateway acceptance
         shell: bash
         env:
@@ -81,4 +86,5 @@ jobs:
             sudo env "PATH=$PATH" python3 tests/classroom_live.py http://127.0.0.1:17452 "$work/token" --tun
           else
             python3 tests/classroom_live.py http://127.0.0.1:17452 "$work/token" --protected --students 40
+            target/debug/examples/classroom-managed "$(command -v easytier-core)" http://127.0.0.1:17452 "$work/token"
           fi

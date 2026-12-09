@@ -34,6 +34,11 @@ name = "windows_helper"
 path = "tests/windows_helper.rs"
 required-features = ["gui"]
 
+[[example]]
+name = "classroom-managed"
+path = "tests/classroom_managed.rs"
+required-features = ["gui"]
+
 [features]
 gui = ["dep:eframe", "dep:memmap2", "dep:rfd", "dep:ring", "dep:ureq", "dep:url", "dep:windows-sys", "dep:zeroize"]
 
