@@ -33,7 +33,10 @@ jobs:
         run: |
           set -euo pipefail
           sha=$(git rev-parse HEAD)
-          test "$sha" = "$(git ls-remote origin refs/heads/main | cut -f1)"
+          if [ "$sha" != "$(git ls-remote origin refs/heads/main | cut -f1)" ]; then
+            echo "Skipping superseded main commit $sha"
+            exit 0
+          fi
           tag=v$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
           if gh release view "$tag" --json assets --jq '[.assets[].name] | contains(["EasyTier-UI-Setup-x64.exe","EasyTier-UI-Setup-arm64.pkg"])' 2>/dev/null | grep -qx true; then
             exit 0
@@ -105,7 +108,8 @@ jobs:
   macos:
     needs: prepare
     if: needs.prepare.outputs.tag != ''
-    runs-on: macos-latest
+    runs-on: macos-15
+    timeout-minutes: 60
     env:
       SIGN_IDENTITY: C55E3DD5B11F4C85BC2EB19BE408E19E69F2E90C
     steps:
@@ -118,12 +122,14 @@ jobs:
           MACOS_SIGNING_P12_PASSWORD: ${{ secrets.MACOS_SIGNING_P12_PASSWORD }}
         run: |
           set -euo pipefail
+          test "$(uname -m)" = arm64
           if [ -z "$MACOS_SIGNING_P12_BASE64" ]; then
             echo "::error::Required Mac Helper Local Signing certificate unavailable."
             exit 1
           fi
           keychain="$RUNNER_TEMP/release.keychain-db"
           password=$(openssl rand -hex 32)
+          echo "::add-mask::$password"
           printf '%s' "$MACOS_SIGNING_P12_BASE64" | base64 -D > "$RUNNER_TEMP/signing.p12"
           security create-keychain -p "$password" "$keychain"
           security unlock-keychain -p "$password" "$keychain"
@@ -134,12 +140,17 @@ jobs:
           security list-keychains -d user -s "$keychain"
           security find-identity -v -p codesigning | awk -v id="$SIGN_IDENTITY" '$2==id {ok=1} END {exit !ok}'
       - uses: dtolnay/rust-toolchain@stable
+      - uses: arduino/setup-protoc@v3
+        with:
+          version: '35.1'
+          repo-token: ${{ github.token }}
       - name: Build desktop and patched EasyTier core
         run: |
           set -euo pipefail
           cargo build --release --features gui --bin easytier-ui
           git clone https://github.com/EasyTier/EasyTier.git "$RUNNER_TEMP/easytier"
           git -C "$RUNNER_TEMP/easytier" checkout --detach 0d9c52b169dc2112687ddefcf571cd01d383193c
+          git -C "$RUNNER_TEMP/easytier" apply --check "$GITHUB_WORKSPACE/easytier-v2.7.1-macos.patch"
           git -C "$RUNNER_TEMP/easytier" apply "$GITHUB_WORKSPACE/easytier-v2.7.1-macos.patch"
           cd "$RUNNER_TEMP/easytier"
           cargo build --locked --release -p easytier --bin easytier-core --bin easytier-cli
@@ -156,6 +167,7 @@ jobs:
           curl -fsSL --retry 3 https://github.com/rustdesk/rustdesk/releases/download/1.5.4/rustdesk-1.5.4-aarch64.dmg -o "$dmg"
           sh scripts/package-easytier-ui-macos-installer.sh 'dist/EasyTier UI.app' "$dmg" dist/EasyTier-UI-Setup-arm64.pkg
           test -s dist/EasyTier-UI-Setup-arm64.pkg
+          pkgutil --expand dist/EasyTier-UI-Setup-arm64.pkg "$RUNNER_TEMP/pkg-check"
       - uses: actions/upload-artifact@v4
         with:
           name: macos-installer
