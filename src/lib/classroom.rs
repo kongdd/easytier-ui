@@ -135,13 +135,19 @@ pub fn local_address(view: Option<&Snapshot>) -> LocalAddress {
 }
 
 /// Students enter only when a classroom teacher is reachable. Never list the local device or relay.
-pub fn roster(view: &Snapshot, is_teacher: bool) -> Option<Vec<(Member<'_>, Targets, &crate::Peer)>> {
+pub fn roster(
+    view: &Snapshot,
+    is_teacher: bool,
+) -> Option<Vec<(Member<'_>, Targets, &crate::Peer)>> {
     local_ip(view)?;
     let members: Vec<_> = view
         .visible_peers()
-        .filter_map(|peer| Some((parse_member(&peer.hostname)?, Targets::for_peer(view, peer)?, peer)))
+        .filter_map(|peer| {
+            Some((parse_member(&peer.hostname)?, Targets::for_peer(view, peer)?, peer))
+        })
         .collect();
-    (is_teacher || members.iter().any(|(member, _, _)| *member == Member::Teacher)).then_some(members)
+    (is_teacher || members.iter().any(|(member, _, _)| *member == Member::Teacher))
+        .then_some(members)
 }
 
 fn parse_member(hostname: &str) -> Option<Member<'_>> {

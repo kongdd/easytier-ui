@@ -189,7 +189,9 @@ impl Panel {
         let Some(session) = &mut self.session else { return };
         let Some(lease) = &mut session.lease else { return };
         let context = context.clone();
-        if let Err(err) = lease.poll(&self.config, &session.course, move || context.request_repaint()) {
+        if let Err(err) =
+            lease.poll(&self.config, &session.course, move || context.request_repaint())
+        {
             self.disconnect(connection);
             self.error = Some(err.to_string());
         }
