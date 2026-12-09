@@ -31,6 +31,8 @@ pub struct Access {
     relay: String,
     key: String,
     pub cidr: Option<String>,
+    #[serde(default)]
+    pub p2p: bool,
 }
 
 impl Access {
@@ -64,11 +66,20 @@ impl Access {
             // A local test gateway must be reached through loopback, not a physical NIC.
             bind_device = (!loopback_relay(&self.relay))
             disable_upnp = true
-            disable_p2p = true
-            disable_tcp_hole_punching = true
-            disable_udp_hole_punching = true
+            disable_p2p = (!self.p2p)
+            disable_tcp_hole_punching = (!self.p2p)
+            disable_udp_hole_punching = (!self.p2p)
+            p2p_only = false
+            need_p2p = (self.p2p && teacher)
+            lazy_p2p = (self.p2p && !teacher)
             relay_network_whitelist = ""
         };
+        if self.p2p {
+            config.insert(
+                "listeners".into(),
+                toml::Value::Array(vec!["tcp://0.0.0.0:0".into(), "udp://0.0.0.0:0".into()]),
+            );
+        }
         if let Some(cidr) = &self.cidr {
             let teacher_ip = teacher_ipv4(cidr)?;
             if teacher {
@@ -124,13 +135,19 @@ pub fn local_address(view: Option<&Snapshot>) -> LocalAddress {
 }
 
 /// Students enter only when a classroom teacher is reachable. Never list the local device or relay.
-pub fn roster(view: &Snapshot, is_teacher: bool) -> Option<Vec<(Member<'_>, Targets)>> {
+pub fn roster(
+    view: &Snapshot,
+    is_teacher: bool,
+) -> Option<Vec<(Member<'_>, Targets, &crate::Peer)>> {
     local_ip(view)?;
     let members: Vec<_> = view
         .visible_peers()
-        .filter_map(|peer| Some((parse_member(&peer.hostname)?, Targets::for_peer(view, peer)?)))
+        .filter_map(|peer| {
+            Some((parse_member(&peer.hostname)?, Targets::for_peer(view, peer)?, peer))
+        })
         .collect();
-    (is_teacher || members.iter().any(|(member, _)| *member == Member::Teacher)).then_some(members)
+    (is_teacher || members.iter().any(|(member, _, _)| *member == Member::Teacher))
+        .then_some(members)
 }
 
 fn parse_member(hostname: &str) -> Option<Member<'_>> {

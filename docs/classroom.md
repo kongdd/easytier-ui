@@ -60,7 +60,7 @@
 
 课堂客户端和管理页共用 `https://ecohydro.top:8443`，复用现有域名，无需新增 DNS 记录。[Caddy](../server/Caddyfile) 按路径分流：
 
-- `/courses`、`/courses/protected`、`/join`、`/teach`、`/close` 转发到本机 `17452`，教师操作需令牌。
+- `/courses`、`/courses/protected`、`/join`、`/teach`、`/close`、`/status` 转发到本机 `17452`，教师操作需令牌。
 - 浏览器直接打开根地址进入 EasyTier Web（本机 `11211`）。管理页仅允许白名单 IP，仍需登录。白名单在服务器 `~/.local/share/easytier-classroom/ingress/caddy.env` 的 `CLASSROOM_ADMIN_CIDRS`，修改后重启 `easytier-classroom-https`。
 
 `8443` 使用独立的 Let's Encrypt 证书，通过 DNS-01 签发，不改现有 `80`、`443`。`amd` 上的 `easytier-classroom-cert-renew.timer` 每天检查续签。续签后，[部署脚本](../scripts/deploy-classroom-cert.sh) 校验证书并重启 `tengxun` 上的 `easytier-classroom-https`。
