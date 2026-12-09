@@ -1,0 +1,201 @@
+name: Release
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      sha: ${{ steps.release.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+      - name: Verify main and acceptance
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse HEAD)
+          test "$sha" = "$(git ls-remote origin refs/heads/main | cut -f1)"
+          tag=v$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          if gh release view "$tag" --json assets --jq '[.assets[].name] | contains(["EasyTier-UI-Setup-x64.exe","EasyTier-UI-Setup-arm64.pkg"])' 2>/dev/null | grep -qx true; then
+            exit 0
+          fi
+          existing=$(git ls-remote origin "refs/tags/$tag" | cut -f1)
+          if [ -n "$existing" ] && [ "$existing" != "$sha" ]; then
+            echo "::error::Existing version belongs to another commit; increment the version."
+            exit 1
+          fi
+          for workflow in ci.yml classroom.yml; do
+            ready=false
+            for attempt in {1..90}; do
+              result=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?head_sha=$sha&event=push" --jq '.workflow_runs[0] | [.status,.conclusion] | @tsv')
+              if [ "$result" = $'completed\tsuccess' ]; then ready=true; break; fi
+              if [[ "$result" == completed* ]]; then echo "::error::$workflow failed: $result"; exit 1; fi
+              sleep 10
+            done
+            "$ready" || exit 1
+          done
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+  windows:
+    needs: prepare
+    if: needs.prepare.outputs.tag != ''
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build desktop
+        run: cargo build --release --features gui --bin easytier-ui
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Download($url, $file, $sha) {
+            Invoke-WebRequest -Uri $url -OutFile $file
+            if ((Get-FileHash $file -Algorithm SHA256).Hash -ne $sha) { throw "Checksum mismatch: $file" }
+          }
+          $temp = $env:RUNNER_TEMP
+          $zip = "$temp\easytier.zip"
+          $msi = "$temp\rustdesk.msi"
+          $inno = "$temp\inno.exe"
+          Download 'https://github.com/EasyTier/EasyTier/releases/download/v2.7.1/easytier-windows-x86_64-v2.7.1.zip' $zip '6279ce18906f345345780b2f0c507125fcae861a54c45cc62efe58d5312de46b'
+          Download 'https://github.com/rustdesk/rustdesk/releases/download/1.5.4/rustdesk-1.5.4-x86_64.msi' $msi 'ed73b724f3e35adadf5c8ec424a03fee88729b37b7553379719a50f2b99c65fd'
+          Download 'https://github.com/jrsoftware/issrc/releases/download/is-6_5_4/innosetup-6.5.4.exe' $inno 'fa73bf47a4da250d185d07561c2bfda387e5e20db77e4570004cf6a133cc10b1'
+          Expand-Archive $zip "$temp\easytier"
+          $core = @(Get-ChildItem "$temp\easytier" -Recurse -File -Filter easytier-core.exe)
+          if ($core.Count -ne 1) { throw 'Expected one EasyTier core' }
+          $payload = "$temp\payload"
+          New-Item -ItemType Directory $payload | Out-Null
+          Copy-Item "$($core[0].DirectoryName)\*" $payload -Recurse
+          if (!(Test-Path "$payload\easytier-cli.exe")) { throw 'Missing EasyTier CLI' }
+          Copy-Item target\release\easytier-ui.exe $payload
+          Set-Content "$payload\classroom-api.txt" 'https://ecohydro.top:8443' -Encoding ascii
+          $install = Start-Process $inno -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=$temp\inno" -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw 'Inno Setup installation failed' }
+          & "$temp\inno\ISCC.exe" "/DPayload=$payload" "/DRustDeskMsi=$msi" scripts\package-easytier-ui-windows.iss
+          if ($LASTEXITCODE -ne 0) { throw 'Installer compilation failed' }
+          if (!(Test-Path dist\EasyTier-UI-Setup-x64.exe)) { throw 'Missing installer' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: dist/EasyTier-UI-Setup-x64.exe
+          if-no-files-found: error
+
+  macos:
+    needs: prepare
+    if: needs.prepare.outputs.tag != ''
+    runs-on: macos-latest
+    env:
+      SIGN_IDENTITY: C55E3DD5B11F4C85BC2EB19BE408E19E69F2E90C
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+      - name: Import required long-term signing identity
+        env:
+          MACOS_SIGNING_P12_BASE64: ${{ secrets.MACOS_SIGNING_P12_BASE64 }}
+          MACOS_SIGNING_P12_PASSWORD: ${{ secrets.MACOS_SIGNING_P12_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$MACOS_SIGNING_P12_BASE64" ]; then
+            echo "::error::Required Mac Helper Local Signing certificate unavailable."
+            exit 1
+          fi
+          keychain="$RUNNER_TEMP/release.keychain-db"
+          password=$(openssl rand -hex 32)
+          printf '%s' "$MACOS_SIGNING_P12_BASE64" | base64 -D > "$RUNNER_TEMP/signing.p12"
+          security create-keychain -p "$password" "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security import "$RUNNER_TEMP/signing.p12" -k "$keychain" -P "$MACOS_SIGNING_P12_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/signing.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain"
+          security find-identity -v -p codesigning | awk -v id="$SIGN_IDENTITY" '$2==id {ok=1} END {exit !ok}'
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build desktop and patched EasyTier core
+        run: |
+          set -euo pipefail
+          cargo build --release --features gui --bin easytier-ui
+          git clone https://github.com/EasyTier/EasyTier.git "$RUNNER_TEMP/easytier"
+          git -C "$RUNNER_TEMP/easytier" checkout --detach 0d9c52b169dc2112687ddefcf571cd01d383193c
+          git -C "$RUNNER_TEMP/easytier" apply "$GITHUB_WORKSPACE/easytier-v2.7.1-macos.patch"
+          cd "$RUNNER_TEMP/easytier"
+          cargo build --locked --release -p easytier --bin easytier-core --bin easytier-cli
+          target/release/easytier-core --help | grep -- --read-only-rpc
+      - name: Build signed application installer
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          printf '%s\n' 'https://ecohydro.top:8443' > "$RUNNER_TEMP/classroom-api.txt"
+          export CLASSROOM_API_FILE="$RUNNER_TEMP/classroom-api.txt"
+          bin="$RUNNER_TEMP/easytier/target/release"
+          sh scripts/package-easytier-ui-macos.sh target/release/easytier-ui "$bin/easytier-core" "$bin/easytier-cli" 'dist/EasyTier UI.app'
+          dmg="$RUNNER_TEMP/rustdesk-1.5.4-aarch64.dmg"
+          curl -fsSL --retry 3 https://github.com/rustdesk/rustdesk/releases/download/1.5.4/rustdesk-1.5.4-aarch64.dmg -o "$dmg"
+          sh scripts/package-easytier-ui-macos-installer.sh 'dist/EasyTier UI.app' "$dmg" dist/EasyTier-UI-Setup-arm64.pkg
+          test -s dist/EasyTier-UI-Setup-arm64.pkg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-installer
+          path: dist/EasyTier-UI-Setup-arm64.pkg
+          if-no-files-found: error
+      - name: Remove temporary signing material
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/signing.p12"
+          if [ -e "$RUNNER_TEMP/release.keychain-db" ]; then
+            security delete-keychain "$RUNNER_TEMP/release.keychain-db"
+          fi
+
+  publish:
+    needs: [prepare, windows, macos]
+    if: always() && needs.prepare.result == 'success' && (needs.windows.result == 'success' || needs.macos.result == 'success')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      SHA: ${{ needs.prepare.outputs.sha }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: '*-installer'
+          path: dist
+          merge-multiple: true
+      - name: Publish acceptance prerelease
+        run: |
+          set -euo pipefail
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$SHA" --prerelease --title "EasyTier UI $TAG (acceptance)" --notes 'Test build. GUI, cross-network NAT and RustDesk require physical-device verification. Upgrade server/classroom.py and Caddy /status route together. macOS uses the required local signing identity; no notarization is claimed.'
+          fi
+          for file in dist/*; do
+            name=$(basename "$file")
+            if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -Fxq "$name"; then
+              gh release upload "$TAG" "$file" --repo "$GITHUB_REPOSITORY"
+            fi
+          done
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url,assets
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '[.assets[].name] | contains(["EasyTier-UI-Setup-x64.exe","EasyTier-UI-Setup-arm64.pkg"])' | grep -qx true
