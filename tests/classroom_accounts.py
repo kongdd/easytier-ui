@@ -115,6 +115,43 @@ class AccountTest(unittest.TestCase):
         self.assertEqual(self.request("/account/networks", self.admin, {"role":"teacher","network_id":None})[0], 200)
         self.assertEqual(self.request("/account/network", teacher), (200, {"network": None}))
 
+    def test_named_course_history_and_gateway_observed_members(self):
+        self.user("teacher1", "teacher")
+        self.user("teacher2", "teacher")
+        one, two = self.login("teacher1"), self.login("teacher2")
+        status, course = self.request("/account/courses", one, {"title": "水文气象学", "password": "course-pass"})
+        self.assertEqual(status, 200)
+        identifier = str(uuid.UUID(course["code"]))
+        self.web.credentials[identifier]["online_peers"] = [
+            {"peer_id": 7, "hostname": "student-1", "ipv4": "10.200.0.2"},
+            {"peer_id": 7, "hostname": "student-1", "ipv4": "10.200.0.2"},
+        ]
+        row = self.request("/account/courses", one)[1]["courses"][0]
+        self.assertEqual(row["title"], "水文气象学")
+        self.assertTrue(row["protected"])
+        self.assertEqual(row["cidr"], "10.200.0.0/24")
+        self.assertIsInstance(row["created_at"], int)
+        self.assertEqual(self.request("/account/course/members", two, course)[0], 403)
+        members = self.request("/account/course/members", one, course)[1]["members"]
+        self.assertEqual(members, [{"peer_id": 7, "hostname": "student-1", "ipv4": "10.200.0.2"}])
+        self.assertEqual(self.request("/account/course/members", self.admin, course)[0], 200)
+        self.assertEqual(self.request("/close", self.admin, course)[0], 200)
+        result = self.request("/account/courses", one)[1]
+        self.assertEqual(result["courses"], [])
+        self.assertEqual(result["history"][0]["title"], "水文气象学")
+        self.assertIsInstance(result["history"][0]["closed_at"], int)
+        self.assertEqual(self.request("/account/courses", two)[1]["history"], [])
+
+    def test_network_list_uses_upstream_summary_without_peer_urls(self):
+        identifier = str(uuid.uuid4())
+        self.web.networks[identifier] = {
+            "network_id": identifier, "network_name": "permanent", "display_name": "常驻网络",
+            "networking_method": "Gateway", "secure_mode": True,
+        }
+        result = self.request("/account/networks", self.admin)[1]
+        self.assertEqual(result["networks"], [{"id": identifier, "name": "常驻网络"}])
+        self.assertEqual(self.request("/account/networks", self.admin, {"role":"teacher", "network_id":identifier})[0], 400)
+
     def test_admin_html_served_without_secrets(self):
         url = f"http://127.0.0.1:{self.server.server_port}/account/admin"
         with urlopen(url, timeout=5) as response:

@@ -77,6 +77,10 @@ class Accounts:
             CREATE TABLE IF NOT EXISTS course_owners (
                 code TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id)
             );
+            CREATE TABLE IF NOT EXISTS course_records (
+                code TEXT PRIMARY KEY, title TEXT NOT NULL, created_at INTEGER,
+                closed_at INTEGER, cidr TEXT, protected INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS role_networks (
                 role TEXT PRIMARY KEY CHECK(role IN ('admin','teacher','student')),
                 network_id TEXT NOT NULL
@@ -167,30 +171,74 @@ class Accounts:
         if user["role"] != "admin" and (not owner or owner["id"] != user["id"]):
             raise ApiError(403)
 
-    def create_course(self, app, user, password):
+    def create_course(self, app, user, password, title=""):
+        if not isinstance(title, str) or len(title) > 80 or any(ord(c) < 32 for c in title):
+            raise ApiError(400)
+        title = title.strip() or "课堂"
         require(user, "admin", "teacher")
         result = app.create(password)
         try:
             with self.db:
                 self.db.execute("INSERT INTO course_owners VALUES (?,?)", (result["code"], user["id"]))
+                self.db.execute("INSERT INTO course_records VALUES (?,?,?,NULL,NULL,?)",
+                                (result["code"], title, int(time.time()), bool(password)))
         except sqlite3.Error:
             app.close(result["code"])
             raise
         return result
 
+    def course_row(self, code, owner, network=None):
+        record = self.db.execute("SELECT * FROM course_records WHERE code=?", (code,)).fetchone()
+        return {
+            "code": code, "owner": owner["username"] if owner else None,
+            "title": record["title"] if record else "课堂",
+            "created_at": record["created_at"] if record else None,
+            "closed_at": record["closed_at"] if record else None,
+            "cidr": network.get("virtual_cidr") if network else record["cidr"] if record else None,
+            "protected": (network["network_name"].startswith("etui-locked-class-")
+                          if network else bool(record["protected"]) if record else False),
+        }
+
     def courses(self, app, user):
         require(user, "admin", "teacher")
         rows = []
-        for code in app.list()["courses"]:
+        for network in app.course_networks():
+            code = uuid.UUID(network["network_id"]).hex
             owner = self.owner(code)
             if user["role"] == "admin" or (owner and owner["id"] == user["id"]):
-                rows.append({"code": code, "owner": owner["username"] if owner else None})
+                rows.append(self.course_row(code, owner, network))
         return rows
 
+    def history(self, user):
+        require(user, "admin", "teacher")
+        rows = []
+        for row in self.db.execute("SELECT code FROM course_records WHERE closed_at IS NOT NULL ORDER BY closed_at DESC LIMIT 200"):
+            owner = self.owner(row["code"])
+            if user["role"] == "admin" or (owner and owner["id"] == user["id"]):
+                rows.append(self.course_row(row["code"], owner))
+        return rows
+
+    def members(self, app, user, code):
+        self.owns(user, code)
+        path, _ = app.network(code)
+        # v2.7.1 exposes admitted credential peers, not registered-member totals.
+        # Only count gateway-observed classroom student credential peers.
+        peers = {}
+        for credential in app.web.call("GET", path + "/credentials")["credentials"]:
+            if credential["credential_id"] != "classroom-student":
+                continue
+            for peer in credential["online_peers"]:
+                peers[peer["peer_id"]] = {key: peer[key] for key in ("peer_id", "hostname", "ipv4")}
+        return {"members": list(peers.values()), "observed_at": int(time.time())}
+
     def close_course(self, app, code):
+        _, network = app.network(code)
         result = app.close(code)
         with self.db:
-            self.db.execute("DELETE FROM course_owners WHERE code=?", (code,))
+            self.db.execute("""INSERT INTO course_records VALUES (?, '课堂', NULL, ?, ?, ?)
+                ON CONFLICT(code) DO UPDATE SET closed_at=excluded.closed_at, cidr=excluded.cidr""",
+                (code, int(time.time()), network.get("virtual_cidr"),
+                 network["network_name"].startswith("etui-locked-class-")))
         return result
 
     def assignment(self, role):
@@ -242,8 +290,6 @@ def eligible(network):
     return (
         network["networking_method"] == "Gateway" and network["secure_mode"] is True
         and not network["network_name"].startswith(("etui-class-", "etui-locked-class-"))
-        and bool(network.get("peer_urls"))
-        and network["peer_urls"][0].startswith("tcp://")
     )
 
 
@@ -253,7 +299,7 @@ def regular_network(app, identifier):
     except (ValueError, TypeError, AttributeError):
         raise ApiError(400) from None
     network = app.web.call("GET", f"{NETWORKS}/{identifier}")
-    if not eligible(network):
+    if not eligible(network) or not network.get("peer_urls") or not network["peer_urls"][0].startswith("tcp://"):
         raise ApiError(400)
     return network
 
@@ -280,7 +326,9 @@ def account_route(app, accounts, route, body, auth):
         case ("GET", "/account/network"):
             return accounts.network(app, user)
         case ("GET", "/account/courses"):
-            return {"courses": accounts.courses(app, user)}
+            return {"courses": accounts.courses(app, user), "history": accounts.history(user)}
+        case ("POST", "/account/course/members"):
+            return accounts.members(app, user, body.get("code"))
     require(user, "admin")
     match route:
         case ("GET", "/account/users"):

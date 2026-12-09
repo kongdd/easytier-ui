@@ -29,7 +29,7 @@ TTL = 24 * 60 * 60
 COURSE_POOL = ipaddress.IPv4Network("10.200.0.0/16")
 MAX_BODY = 4096
 MAX_WEB_BODY = 2 * 1024 * 1024
-BODY_ROUTES = {("POST", path) for path in ("/courses/protected", "/teach", "/join", "/close", "/status", "/account/login", "/account/users", "/account/networks")}
+BODY_ROUTES = {("POST", path) for path in ("/courses/protected", "/teach", "/join", "/close", "/status", "/account/login", "/account/users", "/account/networks", "/account/courses", "/account/course/members")}
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -172,9 +172,11 @@ class Classroom:
         self.passwords = passwords
         self.lock = threading.Lock()
 
+    def course_networks(self):
+        return [network for network in self.web.call("GET", NETWORKS)["networks"] if is_course(network)]
+
     def list(self):
-        networks = self.web.call("GET", NETWORKS)["networks"]
-        return {"courses": [course_code(network) for network in networks if is_course(network)]}
+        return {"courses": [course_code(network) for network in self.course_networks()]}
 
     def create(self, password=None):
         gateway = self.web.call("GET", f"{NETWORKS}/gateway-info")
@@ -301,6 +303,11 @@ class Handler(BaseHTTPRequestHandler):
             if self.path.startswith("/account/"):
                 if accounts is None:
                     raise ApiError(404)
+                if route == ("POST", "/account/courses"):
+                    password = password_text(body.get("password", ""), minimum=8 if body.get("password") else 0)
+                    return accounts.create_course(app, user, password, body.get("title", ""))
+                if route == ("POST", "/account/course/members"):
+                    course_path(body.get("code"))
                 return account_route(app, accounts, route, body, auth)
             if public:
                 return self.route(app, route, body)
