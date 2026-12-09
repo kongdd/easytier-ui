@@ -87,3 +87,18 @@ python3 tests/classroom_live.py http://127.0.0.1:17452 \
 ```
 
 脚本自动建课、启动师生节点、检查互见、关课并验证旧号失效。可在末尾加 `--protected` 测试受密码保护的课程（缺密码及错密码均应拒绝）。不启用 TUN，也不测试 RustDesk。跨设备实测请使用 HTTPS 课堂地址和两端均可达的网关地址。
+
+
+## 账户管理后台
+
+升级服务端时同时部署 server/accounts.py、server/admin.html、server/admin.js 和 Caddy 路由。账户库默认 classroom-accounts.db（CLASSROOM_ACCOUNT_DB 可指定），与课程密码数据库一起备份，权限仅限运行服务的系统账户。
+
+在服务端使用同一运行账户和同一数据库路径初始化首个管理员（交互输入密码，不放在命令行）：
+
+    python3 server/accounts.py bootstrap admin
+
+通过 https://ecohydro.top:8443/account/admin 登录。管理员可以创建/禁用账户、重置密码、指定每种角色的默认常驻网络、查看及关闭所有教师课程；教师仅管理本人创建的课程。旧课程没有账户归属，只有管理员或原有教师令牌可管理。停用最后一个管理员会被拒绝。
+
+默认网络必须预先在 EasyTier Web 中建为 Secure Mode Gateway 网络，不允许选课堂网络。登录后 GET /account/network 下发独立账户凭据（最长一小时），不下发网络主密钥；禁用、改密和改角色会立即撤销登录会话，但已经签发的组网凭据不会立即消失，仍可能保持 P2P 连接，需在网关撤销或等待凭据到期；禁止将此表述为强制断开第三方客户端。新客户端尚需接入账户 API 和安全会话存储，现有客户端继续使用旧教师令牌及课程号。保留 CLASSROOM_TEACHER_TOKEN 时该令牌仍拥有全局课程权限；完成客户端迁移后可取消配置。不要向教师分发管理员令牌。
+
+管理后台不记录账号密码或持久化浏览器会话。生产环境应通过 HTTPS 并对登录路径设置额外限流；管理账户密码至少 12 个字符。

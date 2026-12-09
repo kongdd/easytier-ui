@@ -12,8 +12,14 @@ import time
 import uuid
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, HTTPCookieProcessor, Request, build_opener
+
+if __package__:
+    from .accounts import Accounts, ApiError, account_route
+else:
+    from accounts import Accounts, ApiError, account_route
 
 PREFIX = "etui-class-"
 LOCKED_PREFIX = "etui-locked-class-"
@@ -23,12 +29,7 @@ TTL = 24 * 60 * 60
 COURSE_POOL = ipaddress.IPv4Network("10.200.0.0/16")
 MAX_BODY = 4096
 MAX_WEB_BODY = 2 * 1024 * 1024
-BODY_ROUTES = {("POST", path) for path in ("/courses/protected", "/teach", "/join", "/close", "/status")}
-
-
-class ApiError(Exception):
-    def __init__(self, status):
-        self.status = status
+BODY_ROUTES = {("POST", path) for path in ("/courses/protected", "/teach", "/join", "/close", "/status", "/account/login", "/account/users", "/account/networks")}
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -281,14 +282,42 @@ class Handler(BaseHTTPRequestHandler):
 
     def dispatch(self):
         route = (self.command, self.path)
-        if route not in (("POST", "/join"), ("POST", "/status")) and not hmac.compare_digest(
-            self.headers.get("Authorization", "").encode(), self.server.teacher_auth
-        ):
-            raise ApiError(401)
+        auth = self.headers.get("Authorization", "")
         body = self.read_body() if route in BODY_ROUTES else {}
-        app = self.server.classroom
+        app, accounts = self.server.classroom, self.server.accounts
         with app.lock:
-            return self.route(app, route, body)
+            if self.path.startswith("/account/"):
+                if accounts is None:
+                    raise ApiError(404)
+                return account_route(app, accounts, route, body, auth)
+            if route in (("POST", "/join"), ("POST", "/status")):
+                return self.route(app, route, body)
+            if self.server.teacher_auth and hmac.compare_digest(auth.encode(), self.server.teacher_auth):
+                if accounts and route == ("POST", "/close"):
+                    return accounts.close_course(app, body.get("code"))
+                return self.route(app, route, body)
+            if accounts is None:
+                raise ApiError(401)
+            user = accounts.authenticate(auth)
+            return self.owned_route(app, accounts, user, route, body)
+
+    def owned_route(self, app, accounts, user, route, body):
+        match route:
+            case ("GET", "/courses"):
+                return {"courses": [row["code"] for row in accounts.courses(app, user)]}
+            case ("POST", "/courses"):
+                return accounts.create_course(app, user, None)
+            case ("POST", "/courses/protected"):
+                return accounts.create_course(app, user, password_text(body.get("password"), minimum=8))
+            case ("POST", "/teach") | ("POST", "/close"):
+                code = body.get("code")
+                course_path(code)
+                accounts.owns(user, code)
+                if route[1] == "/close":
+                    return accounts.close_course(app, code)
+                return app.access(code, teacher=True)
+            case _:
+                raise ApiError(404)
 
     def route(self, app, route, body):
         code = body.get("code")
@@ -313,6 +342,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def respond(self):
         self.connection.settimeout(8)
+        if self.command == "GET" and self.path in ADMIN_FILES and self.server.accounts:
+            return self.admin_file()
         try:
             body = self.dispatch()
             status = 200
@@ -330,14 +361,33 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def admin_file(self):
+        filename, content_type = ADMIN_FILES[self.path]
+        data = Path(__file__).with_name(filename).read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     do_GET = respond
     do_POST = respond
 
 
-def serve(address, classroom, token):
+ADMIN_FILES = {
+    "/account/admin": ("admin.html", "text/html; charset=utf-8"),
+    "/account/admin.js": ("admin.js", "text/javascript; charset=utf-8"),
+}
+
+
+def serve(address, classroom, token, accounts=None):
     server = ThreadingHTTPServer(address, Handler)
     server.classroom = classroom
-    server.teacher_auth = f"Bearer {token}".encode()
+    server.teacher_auth = f"Bearer {token}".encode() if token else None
+    server.accounts = accounts
     return server
 
 
@@ -347,14 +397,15 @@ def main():
         os.environ["EASYTIER_WEB_USER"],
         os.environ["EASYTIER_WEB_PASSWORD"],
     )
-    token = os.environ["CLASSROOM_TEACHER_TOKEN"]
-    if len(token) < 32 or not token.isascii() or not token.isalnum():
+    token = os.getenv("CLASSROOM_TEACHER_TOKEN", "")
+    if token and (len(token) < 32 or not token.isascii() or not token.isalnum()):
         raise SystemExit("CLASSROOM_TEACHER_TOKEN must be at least 32 alphanumeric characters")
     os.umask(0o077)
     address = ("127.0.0.1", int(os.getenv("CLASSROOM_PORT", "17452")))
     with closing(Passwords(os.getenv("CLASSROOM_PASSWORD_DB", "classroom-passwords.db"))) as passwords:
-        with serve(address, Classroom(web, passwords), token) as server:
-            server.serve_forever()
+        with closing(Accounts(os.getenv("CLASSROOM_ACCOUNT_DB", "classroom-accounts.db"))) as accounts:
+            with serve(address, Classroom(web, passwords), token, accounts) as server:
+                server.serve_forever()
 
 
 if __name__ == "__main__":
