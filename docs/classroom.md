@@ -23,6 +23,7 @@
 | `22020` | EasyTier 组网网关：师生拿到入网配置后，通过它连入课堂。 | 放行 |
 | `11211` | EasyTier Web 管理页和管理 API，通过 SSH 转发访问。 | 不放行，仅本机监听 |
 | `17452` | 课堂服务的本机端口，由 HTTPS 反代转发到这里。 | 不放行，仅本机监听 |
+| `17453` | 课堂用户管理后台，由 `8443/admin/` 反代。 | 不放行，仅本机监听 |
 
 `tengxun` 的 `443` 已由 Rathole 占用，旧 core 的 `11010` 也保持不变。使用 `8443` 时，腾讯云安全组只需新增入站 TCP `8443` 和 `22020`。若改用现有 `443` 反代，则只需新增 `22020`。
 
@@ -46,21 +47,59 @@
      (umask 077; set -C; openssl rand -hex 32 > "$token_file") || exit 1
    fi
    export CLASSROOM_TEACHER_TOKEN="$(< "$token_file")"
+   # 先按下文初始化管理后台，再设置同一数据库路径：
+   export CLASSROOM_USERS_DB="$HOME/.local/share/easytier-classroom/users.db"
    python3 server/classroom.py
    ```
 
    首次生成的令牌保存在上面的文件中；重启时读取原文件即可。课堂服务默认访问 `http://127.0.0.1:11211`；若 Web 在另一台机器，通过 `EASYTIER_WEB_URL` 指定可信的 HTTPS 地址。服务监听 `127.0.0.1:17452`（可用 `CLASSROOM_PORT` 修改）。
 
-3. 用可信证书配置 HTTPS 反代，将请求转发到 `http://127.0.0.1:17452`。使用 `8443` 时，客户端地址须带端口（如 `https://class.example.com:8443`）；复用 `443` 时可省略。保留 `Authorization` 头，对 `POST /join` 限速，不记录请求体或认证头。师生都用同一个服务地址，令牌只发给教师。
+3. 用可信证书配置 HTTPS 反代，将请求转发到 `http://127.0.0.1:17452`。使用 `8443` 时，客户端地址须带端口（如 `https://class.example.com:8443`）；复用 `443` 时可省略。保留 `Authorization` 头，对 `POST /join` 限速，不记录请求体或认证头。师生都用同一个服务地址。新版客户端用工号和教师密码登录；反代应覆盖 `X-Classroom-IP` 为真实来源地址，用于登录失败限速。
 4. 将课堂服务地址单独写入一行 `classroom-api.txt`：Windows 放在 `easytier-ui.exe` 旁（打包时放进 `payload`）；macOS 打包时设 `CLASSROOM_API_FILE=/path/to/classroom-api.txt`，不要直接修改已签名的应用。文件里只放地址，不放令牌或密码。
 
-不要公开分享课程号、课程密码。课堂密码与 EasyTier 网络密钥独立；学生拿到的是最长 24 小时的入网凭据。密码只保存加盐哈希，数据库默认为服务工作目录下的 `classroom-passwords.db`（可用 `CLASSROOM_PASSWORD_DB` 指定）。请与 EasyTier Web 数据库一起备份；密码库丢失时受保护课程拒绝入课。持有教师令牌的人可管理专用账号下的所有课堂。
+不要公开分享课程号、课程密码。课堂密码与 EasyTier 网络密钥独立；学生拿到的是最长 24 小时的入网凭据。密码只保存加盐哈希，数据库默认为服务工作目录下的 `classroom-passwords.db`（可用 `CLASSROOM_PASSWORD_DB` 指定）。请与 EasyTier Web 数据库一起备份；密码库丢失时受保护课程拒绝入课。`CLASSROOM_TEACHER_TOKEN` 是兼容旧版的全局令牌，可以管理全部课程，包括没有归属的旧课。切换到独立教师账号前，务必轮换曾经共用的全局令牌，之后只交由运维保管。
+
+### 课堂用户管理
+
+管理后台独立于 EasyTier Web，不修改 `et.db`。两个进程使用同一份 `CLASSROOM_USERS_DB`，其中保存教师账号、学生名册和课程归属。请将它纳入课堂备份。未设置该变量时，课堂 API 只支持旧令牌模式，不提供教师密码登录。
+
+在服务器仓库根目录运行以下命令，先启动管理后台，再启动配置了相同数据库绝对路径的课堂 API。两个服务都需设置 `CLASSROOM_USERS_DB`，无需配置管理员令牌。
+
+```bash
+umask 077
+state="$HOME/.local/share/easytier-classroom"
+mkdir -p "$state"
+export CLASSROOM_USERS_DB="$state/users.db"
+python3 -B -m server.admin
+```
+
+`tengxun` 已由 systemd 用户服务 `easytier-classroom-admin` 启动后台，白名单内的管理员可直接打开[课堂管理后台](https://ecohydro.top:8443/admin/)。无需 SSH 隧道或用户名。
+
+- 首次使用初始密码 `admin` 登录后，必须立即设置 8–128 个字符的新密码，才能访问名册。部署时应先限制白名单，完成初始化后再开放给其他管理员。
+- 后续点击右上角「修改密码」，验证当前密码后保存。旧会话随即失效，当前浏览器会自动重新登录。密码以加盐 scrypt 摘要保存在用户库中，重启不会重置。旧管理员令牌不再有效，教师个人令牌不受影响。
+
+如果返回 403，先核实管理员的公网出口 IP。也可临时通过 SSH 访问：
+
+```sh
+ssh -N -L 127.0.0.1:17453:127.0.0.1:17453 tengxun
+```
+
+隧道建立后打开[本机转发地址](http://127.0.0.1:17453/)。不要将该端口暴露到公网，也不要将任何令牌写入安装包。
+
+- 「添加用户 → 教师」填写工号、姓名和 8–128 个字符的教师密码，单独告知教师本人。已有教师沿用原编号作为工号，首次使用密码前请在名册中点「设置密码」。忘记密码也在此重置，无需重建账号，原有课程归属不变。
+- 教师登录会话有效期 8 小时，只保存在内存中。退出登录、重置密码或禁用账号会使对应会话失效。课堂服务重启后需要重新登录。
+- 旧版客户端仍可用教师令牌。名册「更多操作」可复制或重置令牌，旧版仅存摘要的令牌需重置一次才能复制。设置教师密码不会更换旧令牌；如怀疑令牌泄露，请同时重置令牌或禁用账号。
+- 首次签发新版教师令牌时，管理后台在用户库旁生成密钥文件（例如 `users.db.key`）。令牌由密钥和每次签发的随机值推导，不以明文入库。请单独加密备份该密钥，恢复时与用户库配套使用。
+- 禁用教师阻止其后续管理请求，不会撤回已经发放的组网凭据。需要断开整门课时，应另行关课。
+- 批量导入学生时，从 Excel 复制「学号、姓名」两列数据，不含表头，每次最多 500 人。学号列请设为文本以保留前导零。遇到重复编号或无效数据，整批不写入。
+- 学生记录只用于维护名册。入课仍使用课程号和可选密码，不核验学号；在名册中禁用学生不会阻止入课，也不能用来证明出勤。
 
 ### tengxun 的 8443 入口
 
 课堂客户端和管理页共用 `https://ecohydro.top:8443`，复用现有域名，无需新增 DNS 记录。[Caddy](../server/Caddyfile) 按路径分流：
 
-- `/courses`、`/courses/protected`、`/join`、`/teach`、`/close`、`/status` 转发到本机 `17452`，教师操作需令牌。
+- `/teacher/login`、`/teacher/logout`、`/courses`、`/courses/protected`、`/join`、`/teach`、`/close`、`/status` 转发到本机 `17452`，教师管理操作须携带登录会话或旧版令牌。
+- `/admin/` 进入课堂用户管理后台（本机 `17453`）。沿用 `CLASSROOM_ADMIN_CIDRS`；如只允许某个额外地址访问课堂管理，可在同一份 `caddy.env` 中配置 `CLASSROOM_ROSTER_CIDRS`，不影响根地址的访问权限。
 - 浏览器直接打开根地址进入 EasyTier Web（本机 `11211`）。管理页仅允许白名单 IP，仍需登录。白名单在服务器 `~/.local/share/easytier-classroom/ingress/caddy.env` 的 `CLASSROOM_ADMIN_CIDRS`，修改后重启 `easytier-classroom-https`。
 
 `8443` 使用独立的 Let's Encrypt 证书，通过 DNS-01 签发，不改现有 `80`、`443`。`amd` 上的 `easytier-classroom-cert-renew.timer` 每天检查续签。续签后，[部署脚本](../scripts/deploy-classroom-cert.sh) 校验证书并重启 `tengxun` 上的 `easytier-classroom-https`。

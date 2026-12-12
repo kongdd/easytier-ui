@@ -10,7 +10,11 @@ https://{$CLASSROOM_HOST}:8443 {
 	bind {$CLASSROOM_BIND:0.0.0.0}
 	tls {$CLASSROOM_TLS_CERT} {$CLASSROOM_TLS_KEY}
 
-	@classroom path /courses /courses/protected /join /teach /close /status
+	@classroom path /courses /courses/protected /join /teach /close /status /teacher/login /teacher/logout
+	@roster {
+		path /admin /admin/*
+		remote_ip {$CLASSROOM_ADMIN_CIDRS:127.0.0.1 ::1} {$CLASSROOM_ROSTER_CIDRS}
+	}
 	@admins remote_ip {$CLASSROOM_ADMIN_CIDRS:127.0.0.1 ::1}
 	route {
 		handle @classroom {
@@ -18,6 +22,17 @@ https://{$CLASSROOM_HOST}:8443 {
 				max_size 4096
 			}
 			reverse_proxy 127.0.0.1:17452 {
+				header_up X-Classroom-IP {remote_host}
+				header_up -Cookie
+			}
+		}
+		handle @roster {
+			redir /admin /admin/ 308
+			uri strip_prefix /admin
+			request_body {
+				max_size 1048576
+			}
+			reverse_proxy 127.0.0.1:17453 {
 				header_up -Cookie
 			}
 		}

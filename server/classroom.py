@@ -6,11 +6,12 @@ import http.cookiejar
 import ipaddress
 import json
 import os
+import secrets
 import sqlite3
 import threading
 import time
 import uuid
-from contextlib import closing
+from contextlib import closing, nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, HTTPCookieProcessor, Request, build_opener
@@ -23,7 +24,9 @@ TTL = 24 * 60 * 60
 COURSE_POOL = ipaddress.IPv4Network("10.200.0.0/16")
 MAX_BODY = 4096
 MAX_WEB_BODY = 2 * 1024 * 1024
-BODY_ROUTES = {("POST", path) for path in ("/courses/protected", "/teach", "/join", "/close", "/status")}
+BODY_ROUTES = {("POST", path) for path in (
+    "/courses/protected", "/teach", "/join", "/close", "/status", "/teacher/login",
+)}
 
 
 class ApiError(Exception):
@@ -166,16 +169,22 @@ def classroom_cidr(network):
 
 
 class Classroom:
-    def __init__(self, web, passwords):
+    def __init__(self, web, passwords, users=None):
         self.web = web
         self.passwords = passwords
+        self.users = users
         self.lock = threading.Lock()
 
-    def list(self):
-        networks = self.web.call("GET", NETWORKS)["networks"]
-        return {"courses": [course_code(network) for network in networks if is_course(network)]}
+    def can_manage(self, code, teacher_id):
+        # The original teacher token is trusted to manage even unassigned courses.
+        return teacher_id is None or self.users.owner(code) == teacher_id
 
-    def create(self, password=None):
+    def list(self, teacher_id=None):
+        networks = self.web.call("GET", NETWORKS)["networks"]
+        codes = (course_code(network) for network in networks if is_course(network))
+        return {"courses": [code for code in codes if self.can_manage(code, teacher_id)]}
+
+    def create(self, password=None, teacher_id=None):
         gateway = self.web.call("GET", f"{NETWORKS}/gateway-info")
         if not (gateway["enabled"] and gateway["relay_data"]):
             raise ApiError(503)
@@ -185,13 +194,13 @@ class Classroom:
         if password:
             self.passwords.add(name, password)
         try:
-            return {"code": self.create_network(name)}
-        except ApiError:
+            return {"code": self.create_network(name, teacher_id)}
+        except Exception:
             if password:
                 self.passwords.remove(name)
             raise
 
-    def create_network(self, name):
+    def create_network(self, name, teacher_id=None):
         networks = self.web.call("GET", NETWORKS)["networks"]
         settings = {
             "display_name": "课堂",
@@ -204,7 +213,9 @@ class Classroom:
         path = course_path(code)
         try:
             self.credential(path)
-        except ApiError:
+            if teacher_id is not None:
+                self.users.assign(code, teacher_id)
+        except Exception:
             try:
                 self.web.call("DELETE", path)
             except ApiError:
@@ -212,8 +223,10 @@ class Classroom:
             raise
         return code
 
-    def network(self, code):
+    def network(self, code, teacher_id=None):
         path = course_path(code)
+        if not self.can_manage(code, teacher_id):
+            raise ApiError(403)
         network = self.web.call("GET", path)
         if not is_course(network):
             raise ApiError(404)
@@ -230,8 +243,8 @@ class Classroom:
         request = {"credential_id": CREDENTIAL, "ttl_seconds": TTL, "reusable": True}
         return self.web.call("POST", path, request)["credential_secret"]
 
-    def access(self, code, teacher, password=b""):
-        path, network = self.network(code)
+    def access(self, code, teacher, password=b"", teacher_id=None):
+        path, network = self.network(code, teacher_id)
         name = network["network_name"]
         if not teacher and name.startswith(LOCKED_PREFIX) and not self.passwords.allows(name, password):
             raise ApiError(403)
@@ -254,12 +267,54 @@ class Classroom:
             raise
         return {"active": True}
 
-    def close(self, code):
-        path, network = self.network(code)
+    def close(self, code, teacher_id=None):
+        path, network = self.network(code, teacher_id)
         self.web.call("DELETE", path)
+        if self.users is not None:
+            self.users.forget(code)
         if network["network_name"].startswith(LOCKED_PREFIX):
             self.passwords.remove(network["network_name"])
         return {}
+
+
+class TeacherSessions:
+    """Access is serialized with classroom requests. Never log passwords or session keys."""
+    def __init__(self, users):
+        self.users = users
+        self.sessions = {}
+        self.failures = []
+
+    def login(self, body, source):
+        if self.users is None:
+            raise ApiError(503)
+        number, password = body.get("number"), body.get("password")
+        if not isinstance(number, str) or not isinstance(password, str):
+            raise ApiError(400)
+        now = time.monotonic()
+        self.failures = [(t, ip) for t, ip in self.failures if now - t < 60]
+        if len(self.failures) >= 60 or sum(ip == source for _, ip in self.failures) >= 5:
+            raise ApiError(429)
+        identity = self.users.authenticate(number, password)
+        if not identity:
+            self.failures.append((now, source))
+            raise ApiError(401)
+        self.sessions = {k: v for k, v in self.sessions.items() if v[0] > now}
+        token = secrets.token_hex(32)
+        self.sessions[token] = (now + 8 * 3600, *identity)
+        return {"token": token}
+
+    def logout(self, token):
+        self.sessions.pop(token, None)
+
+    def teacher_id(self, token):
+        session = self.sessions.get(token)
+        if session is None:
+            return None
+        expires, teacher_id, version = session
+        if expires <= time.monotonic() or not self.users.session_valid(teacher_id, version):
+            del self.sessions[token]
+            raise ApiError(401)
+        return teacher_id
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -271,43 +326,60 @@ class Handler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if not 0 < length <= MAX_BODY:
-                raise ApiError(400)
+                return None
             body = json.loads(self.rfile.read(length))
         except ValueError:
-            raise ApiError(400) from None
-        if not isinstance(body, dict):
-            raise ApiError(400)
-        return body
+            return None
+        return body if isinstance(body, dict) else None
+
+    def authenticate(self, users):
+        auth = self.headers.get("Authorization", "")
+        if hmac.compare_digest(auth.encode(), self.server.teacher_auth):
+            return None
+        if users is not None and auth.startswith("Bearer "):
+            token = auth.removeprefix("Bearer ")
+            teacher_id = self.server.sessions.teacher_id(token) or users.teacher_id(token)
+            if teacher_id is not None:
+                return teacher_id
+        raise ApiError(401)
 
     def dispatch(self):
         route = (self.command, self.path)
-        if route not in (("POST", "/join"), ("POST", "/status")) and not hmac.compare_digest(
-            self.headers.get("Authorization", "").encode(), self.server.teacher_auth
-        ):
-            raise ApiError(401)
-        body = self.read_body() if route in BODY_ROUTES else {}
         app = self.server.classroom
+        public = route in (("POST", "/join"), ("POST", "/status"))
+        # Read outside the lock, but report malformed bodies only after authentication.
+        body = self.read_body() if route in BODY_ROUTES else {}
         with app.lock:
-            return self.route(app, route, body)
+            if route == ("POST", "/teacher/login"):
+                source = self.headers.get("X-Classroom-IP", self.client_address[0])
+                return self.server.sessions.login(body or {}, source)
+            if route == ("POST", "/teacher/logout"):
+                token = self.headers.get("Authorization", "").removeprefix("Bearer ")
+                self.server.sessions.logout(token)
+                return {}
+            teacher_id = None if public else self.authenticate(app.users)
+            if body is None:
+                raise ApiError(400)
+            return self.route(app, route, body, teacher_id)
 
-    def route(self, app, route, body):
+    def route(self, app, route, body, teacher_id):
         code = body.get("code")
         match route:
             case ("GET", "/courses"):
-                return app.list()
+                return app.list(teacher_id)
             case ("POST", "/courses"):
-                return app.create()
+                return app.create(teacher_id=teacher_id)
             case ("POST", "/courses/protected"):
-                return app.create(password_text(body.get("password"), minimum=8))
+                return app.create(password_text(body.get("password"), minimum=8), teacher_id)
             case ("POST", "/teach"):
-                return app.access(code, teacher=True)
+                return app.access(code, teacher=True, teacher_id=teacher_id)
             case ("POST", "/join"):
                 password = password_text(body.get("password", ""))
                 return app.access(code, teacher=False, password=password)
             case ("POST", "/status"):
                 return app.status(code)
             case ("POST", "/close"):
-                return app.close(code)
+                return app.close(code, teacher_id)
             case _:
                 raise ApiError(404)
 
@@ -334,11 +406,30 @@ class Handler(BaseHTTPRequestHandler):
     do_POST = respond
 
 
+class ClassroomServer(ThreadingHTTPServer):
+    # A whole class may connect at once; Python 3.10–3.14 queue only five by default.
+    request_queue_size = 64
+
+
 def serve(address, classroom, token):
-    server = ThreadingHTTPServer(address, Handler)
+    server = ClassroomServer(address, Handler)
     server.classroom = classroom
+    server.sessions = TeacherSessions(classroom.users)
     server.teacher_auth = f"Bearer {token}".encode()
     return server
+
+
+def configured_users():
+    path = os.getenv("CLASSROOM_USERS_DB")
+    if path is None:
+        return nullcontext()
+    if not os.path.isabs(path) or not os.path.isfile(path):
+        raise SystemExit("CLASSROOM_USERS_DB must be an absolute path to an existing file")
+    if __package__:
+        from .users import Users
+    else:
+        from users import Users
+    return closing(Users(path))
 
 
 def main():
@@ -352,8 +443,9 @@ def main():
         raise SystemExit("CLASSROOM_TEACHER_TOKEN must be at least 32 alphanumeric characters")
     os.umask(0o077)
     address = ("127.0.0.1", int(os.getenv("CLASSROOM_PORT", "17452")))
-    with closing(Passwords(os.getenv("CLASSROOM_PASSWORD_DB", "classroom-passwords.db"))) as passwords:
-        with serve(address, Classroom(web, passwords), token) as server:
+    password_db = os.getenv("CLASSROOM_PASSWORD_DB", "classroom-passwords.db")
+    with closing(Passwords(password_db)) as passwords, configured_users() as users:
+        with serve(address, Classroom(web, passwords, users), token) as server:
             server.serve_forever()
 
 

@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>课堂管理 · EasyTier</title>
+  <link rel="stylesheet" href="./admin.css">
+  <script src="./admin.js" defer></script>
+</head>
+<body>
+  <main>
+    <form id="login" class="panel" autocomplete="off">
+      <span class="brand">EasyTier</span>
+      <h1>课堂管理</h1>
+      <p>仅供管理员维护教师账号和学生名册。</p>
+      <label>管理员密码
+        <input id="secret" type="password" autocomplete="current-password" required autofocus>
+      </label>
+      <p role="alert"></p>
+      <button class="primary">登录</button>
+    </form>
+
+    <div id="workspace" hidden>
+      <header>
+        <span class="brand">EasyTier <span>课堂管理</span></span>
+        <div class="controls">
+          <button id="change-password">修改管理员密码</button>
+          <button id="logout">退出登录</button>
+        </div>
+      </header>
+      <section id="roster">
+        <div class="bar">
+          <h1>用户名册</h1>
+          <div class="controls">
+            <button id="import">批量导入学生</button>
+            <button id="add" class="primary">＋ 添加用户</button>
+          </div>
+        </div>
+        <p>教师使用工号和密码登录。学生名册仅作登记，禁用记录不会阻止入课。</p>
+        <p id="notice" role="status"></p>
+        <p role="alert"></p>
+        <div class="panel">
+          <div class="bar toolbar">
+            <input id="search" type="search" aria-label="搜索姓名或编号" placeholder="搜索姓名或编号" autocomplete="off">
+            <span id="count" role="status"></span>
+          </div>
+          <table aria-label="用户名册">
+            <thead>
+              <tr><th>姓名 / 编号</th><th>身份</th><th>状态</th><th>操作</th></tr>
+            </thead>
+            <tbody id="rows"></tbody>
+          </table>
+          <p id="empty"></p>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <dialog id="password-dialog" aria-labelledby="password-title">
+    <form id="password-form">
+      <h2 id="password-title">修改管理员密码</h2>
+      <p>新密码限 8–128 个字符。其他设备需重新登录。</p>
+      <fieldset id="current-field">
+        <label>当前密码<input id="current" type="password" autocomplete="current-password" required></label>
+      </fieldset>
+      <label>新密码<input id="new-password" type="password" autocomplete="new-password" required></label>
+      <label>确认新密码<input id="confirm-password" type="password" autocomplete="new-password" required></label>
+      <p role="alert"></p>
+      <div class="actions">
+        <button id="cancel-password" type="button">取消</button>
+        <button class="primary">保存密码</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="teacher-dialog" aria-labelledby="teacher-title">
+    <form id="teacher-form" autocomplete="off">
+      <h2 id="teacher-title">设置教师密码</h2>
+      <p id="teacher-name"></p>
+      <p>保存后，该教师的旧会话将失效，需用工号和新密码重新登录。</p>
+      <label>新密码
+        <input id="teacher-password" type="password" autocomplete="new-password" placeholder="8–128 个字符，不能全为空白" required>
+      </label>
+      <label>确认新密码
+        <input id="teacher-confirm" type="password" autocomplete="new-password" required>
+      </label>
+      <p role="alert"></p>
+      <div class="actions">
+        <button id="cancel-teacher" type="button">取消</button>
+        <button class="primary">保存教师密码</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="editor" aria-labelledby="editor-title">
+    <form id="create" autocomplete="off">
+      <h2 id="editor-title">添加用户</h2>
+      <fieldset id="single">
+        <label>身份
+          <select id="role">
+            <option value="teacher">教师</option>
+            <option value="student">学生</option>
+          </select>
+        </label>
+        <label><span id="number-label">工号</span>
+          <input id="number" required maxlength="64" pattern=".*\S.*">
+        </label>
+        <label>姓名<input id="name" required maxlength="64" pattern=".*\S.*"></label>
+        <fieldset id="teacher-field">
+          <label>教师初始密码
+            <input id="initial-password" type="password" autocomplete="new-password" placeholder="8–128 个字符，不能全为空白" required>
+          </label>
+        </fieldset>
+      </fieldset>
+      <fieldset id="batch" disabled>
+        <p>从 Excel 选中「学号、姓名」两列，跳过表头，直接复制粘贴。每次最多 500 人。</p>
+        <p>学号在本批次内重复或与已有编号重复，整批取消导入。</p>
+        <label>学生名单
+          <textarea id="students" rows="7" required spellcheck="false" placeholder="00123&#9;张明&#10;00124&#9;李华"></textarea>
+        </label>
+      </fieldset>
+      <p role="alert"></p>
+      <div class="actions">
+        <button id="cancel" type="button">取消</button>
+        <button id="save" class="primary">确认添加</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="issued" aria-labelledby="issued-title">
+    <h2 id="issued-title">教师令牌</h2>
+    <p id="recipient"></p>
+    <p>请仅发给教师本人。关闭后可在名册中再次复制。</p>
+    <input id="token" aria-label="教师令牌" readonly autocomplete="off">
+    <p id="feedback" role="status"></p>
+    <div class="actions">
+      <button id="done">关闭</button>
+      <button id="copy" class="primary" autofocus>复制令牌</button>
+    </div>
+  </dialog>
+</body>
+</html>
