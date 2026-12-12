@@ -398,7 +398,7 @@ struct Desktop {
     startup: io::Result<Startup>,
     page: Page,
     settings: settings::Panel,
-    startup_profile: Option<Option<PathBuf>>,
+    startup_profile: Option<PathBuf>,
     last_height: Option<f32>,
 }
 
@@ -423,17 +423,16 @@ impl Desktop {
             startup,
             page,
             settings: settings::Panel::default(),
-            startup_profile: Some(profile),
+            startup_profile: profile,
             last_height: None,
         }
     }
 
-    fn enter(&mut self) {
+    fn unlock_admin(&mut self) {
+        self.admin_unlocked = true;
         self.page = Page::Admin;
         let result = (|| {
-            if let Some(profile) = self.startup_profile.take() {
-                self.app.load_profile(profile)?;
-            }
+            self.app.load_profile(self.startup_profile.take())?;
             if self.app.bundled_profile.is_some() {
                 self.app.connect()?;
             }
@@ -466,17 +465,15 @@ impl Desktop {
             })
             .inner;
         if class_clicked && !classroom {
-            self.app.connection.disconnect();
-            self.app.invitations = invitations::Panel::default();
             self.settings = settings::Panel::default();
             self.page = Page::Classroom;
         } else if admin_clicked && classroom {
             self.classroom.clear_token();
-            if self.admin_unlocked {
-                self.enter();
+            self.page = if self.admin_unlocked {
+                Page::Admin
             } else {
-                self.page = Page::Locked(unlock::Form::default());
-            }
+                Page::Locked(unlock::Form::default())
+            };
         }
     }
 
@@ -489,8 +486,7 @@ impl Desktop {
             }
             Page::Locked(unlock) => {
                 if unlock.show(ui, &mut self.login) {
-                    self.admin_unlocked = true;
-                    self.enter();
+                    self.unlock_admin();
                     ui.ctx().request_repaint();
                 }
             }
@@ -499,8 +495,10 @@ impl Desktop {
                 if let Ok(login) = &self.login {
                     self.settings.show(ui.ctx(), login, &mut self.startup);
                 }
-                self.app.show_invites(ui.ctx());
             }
+        }
+        if self.admin_unlocked && !self.classroom.active() {
+            self.app.show_invites(ui.ctx());
         }
         handoff::show(ui.ctx());
     }

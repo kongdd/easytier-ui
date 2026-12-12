@@ -134,7 +134,7 @@ fn desktop_auto_connects_to_bundled_network_and_stays_on_dashboard() {
     )
     .unwrap();
     let mut desktop = desktop_with_record(&dir.path().join("login"), &profile);
-    desktop.startup_profile = Some(None);
+    desktop.startup_profile = None;
     desktop.app.bundled_profile = bundled_profile(&executable).unwrap();
     let context = egui::Context::default();
     theme::install(&context);
@@ -142,7 +142,7 @@ fn desktop_auto_connects_to_bundled_network_and_stays_on_dashboard() {
     assert!(text_bounds(&locked, "组网节点").is_none());
     assert_eq!(desktop.app.connection.status(), Status::Stopped);
 
-    desktop.enter();
+    desktop.unlock_admin();
     assert_eq!(desktop.app.selected.as_ref().unwrap().0, profile);
     assert_eq!(desktop.app.connection.status(), Status::Checking);
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -175,6 +175,18 @@ fn desktop_auto_connects_to_bundled_network_and_stays_on_dashboard() {
     for button in [refresh, disconnect] {
         assert!((button.center().y - settings.center().y).abs() < 2.0);
     }
+    let started = desktop.app.connection.connection_time().unwrap().0;
+    click(&mut desktop, &context, &running, "上课");
+    let classroom = render_desktop(&mut desktop, &context, vec![]);
+    assert_eq!(desktop.app.connection.status(), Status::Running);
+    click(&mut desktop, &context, &classroom, "加入课程");
+    assert!(!desktop.classroom.active());
+    let notice = render_desktop(&mut desktop, &context, vec![]);
+    assert!(text_bounds(&notice, "请先在「管理员」页断开当前组网，再加入课程。").is_some());
+
+    let running = open_admin(&mut desktop, &context);
+    assert_eq!(desktop.app.connection.connection_time().unwrap().0, started);
+    assert!(desktop.app.error.is_none());
     click(&mut desktop, &context, &running, "断开");
     let offline = render_desktop(&mut desktop, &context, vec![]);
     assert_eq!(desktop.app.connection.status(), Status::Stopped);
@@ -185,6 +197,9 @@ fn desktop_auto_connects_to_bundled_network_and_stays_on_dashboard() {
     let connect = text_bounds(&offline, "连接").unwrap().0;
     assert!(status.right() < connect.left());
     assert!((status.center().y - connect.center().y).abs() < 2.0);
+    click(&mut desktop, &context, &offline, "上课");
+    let offline = open_admin(&mut desktop, &context);
+    assert_eq!(desktop.app.connection.status(), Status::Stopped);
     click(&mut desktop, &context, &offline, "连接");
     assert_eq!(desktop.app.connection.status(), Status::Checking);
 }

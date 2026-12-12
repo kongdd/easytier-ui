@@ -123,7 +123,12 @@ impl Panel {
         } else if let Some(action) =
             ui.add_enabled_ui(!pending, |ui| entry(ui, &mut self.form)).inner
         {
-            self.request(ui, action);
+            match action {
+                Action::Join(..) | Action::Teach(_) if connection.status() != Status::Stopped => {
+                    self.error = Some("请先在「管理员」页断开当前组网，再加入课程。".into());
+                }
+                action => self.request(ui, action),
+            }
         }
         if pending {
             ui.spinner();
