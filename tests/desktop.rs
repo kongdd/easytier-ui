@@ -1,6 +1,18 @@
 use super::*;
 use egui::{FullOutput, Rect, Shape};
-use std::fs;
+use serde_json::{Value, json};
+use std::{fs, net::TcpListener};
+
+pub(super) fn render_ui(
+    context: &egui::Context,
+    input: egui::RawInput,
+    draw: impl FnMut(&mut egui::Ui),
+) -> FullOutput {
+    let mut output = context.run_ui(input, draw);
+    // Headless tests inspect shapes without uploading textures.
+    output.textures_delta.clear();
+    output
+}
 
 #[test]
 fn viewport_uses_the_bundled_app_icon() {
@@ -23,7 +35,9 @@ fn dashboard_fits_content_without_overriding_fullscreen_or_manual_resizes() {
         let viewport = input.viewports.get_mut(&ViewportId::ROOT).unwrap();
         viewport.monitor_size = Some(egui::vec2(1400.0, 900.0));
         viewport.fullscreen = Some(fullscreen);
-        let mut output = context.run(input, |context| fit_window(context, &mut previous, content));
+        let mut output = render_ui(&context, input, |ui| {
+            fit_window(ui.ctx(), &mut previous, content, SETUP_HEIGHT)
+        });
         std::mem::take(&mut output.viewport_output.get_mut(&ViewportId::ROOT).unwrap().commands)
     };
     let sizes = |commands: Vec<ViewportCommand>| {
@@ -58,6 +72,7 @@ fn connection_page_distinguishes_input_from_profile_details_and_keeps_connect_in
         error: Some("配置加载失败。\n".repeat(30)),
         invitations: invitations::Panel::default(),
         fitted_height: None,
+        window: startup::Window::default(),
     };
 
     for selected in [false, true] {
@@ -141,7 +156,13 @@ fn desktop_auto_connects_to_bundled_network_and_stays_on_dashboard() {
         assert!(Instant::now() < deadline, "{:?}", desktop.app.error);
         thread::sleep(Duration::from_millis(10));
     };
-    assert!(text_bounds(&running, "bundled-network").is_some());
+    for label in ["bundled-network", "连接时间", "P2P 直连 2", "中继 0", "Log"] {
+        assert!(text_bounds(&running, label).is_some(), "missing {label}");
+    }
+    assert!(desktop.app.connection.connection_time().is_some());
+    assert!(running.shapes.iter().any(|shape| {
+        matches!(&shape.shape, Shape::Text(text) if text.galley.job.text.starts_with("连接时长"))
+    }));
     let fitted = desktop.app.fitted_height.unwrap();
     let last_node_bottom = text_bounds(&running, "node-c").unwrap().0.bottom();
     assert!((12.0..55.0).contains(&(fitted - last_node_bottom)), "fitted height: {fitted}");
@@ -157,6 +178,7 @@ fn desktop_auto_connects_to_bundled_network_and_stays_on_dashboard() {
     click(&mut desktop, &context, &running, "断开");
     let offline = render_desktop(&mut desktop, &context, vec![]);
     assert_eq!(desktop.app.connection.status(), Status::Stopped);
+    assert!(desktop.app.connection.connection_time().is_none());
     assert!(text_bounds(&offline, "组网节点").is_some());
     assert!(text_bounds(&offline, "连接设置").is_none());
     let status = text_bounds(&offline, "● 未连接").unwrap().0;
@@ -176,10 +198,11 @@ fn classroom_layout_keeps_navigation_and_join_action_visible_at_supported_sizes(
         let context = egui::Context::default();
         theme::install(&context);
         let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height));
-        let output = context
-            .run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |context| {
-                desktop.show(context)
-            });
+        let output = render_ui(
+            &context,
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| desktop.show(ui),
+        );
         let visible = |label: &str| {
             let (rect, clip) =
                 text_bounds(&output, label).unwrap_or_else(|| panic!("missing {label}"));
@@ -507,7 +530,7 @@ fn assert_setting_row(output: &FullOutput, title: &str, description: &str, actio
 }
 
 fn assert_settings_layout(context: &egui::Context, output: &FullOutput, labels: &[&str]) {
-    let dialog = context.memory(|memory| memory.area_rect(egui::Id::new("settings"))).unwrap();
+    let dialog = context.memory(|memory| memory.area_rect(egui::Id::unique("settings"))).unwrap();
     assert!(context.content_rect().contains_rect(dialog), "dialog is clipped: {dialog:?}");
     assert!(dialog.height() < 320.0, "dialog didn't fit its contents: {dialog:?}");
     for label in labels {
@@ -572,6 +595,7 @@ fn desktop_with_record(record: &std::path::Path, profile: &std::path::Path) -> D
             error: None,
             invitations: invitations::Panel::default(),
             fitted_height: None,
+            window: startup::Window::default(),
         },
         Login::open(record.into()),
         Some(profile.into()),
@@ -652,8 +676,8 @@ fn render_desktop(
     events: Vec<egui::Event>,
 ) -> FullOutput {
     let screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(560.0, 430.0)));
-    context.run(egui::RawInput { screen_rect, events, ..Default::default() }, |context| {
-        desktop.show(context)
+    render_ui(context, egui::RawInput { screen_rect, events, ..Default::default() }, |ui| {
+        desktop.show(ui)
     })
 }
 
@@ -663,13 +687,17 @@ fn click(desktop: &mut Desktop, context: &egui::Context, output: &FullOutput, la
 }
 
 fn click_events(pos: egui::Pos2) -> Vec<egui::Event> {
-    let button = |pressed| egui::Event::PointerButton {
+    pointer_click(pos, egui::PointerButton::Primary)
+}
+
+fn pointer_click(pos: egui::Pos2, button: egui::PointerButton) -> Vec<egui::Event> {
+    let event = |pressed| egui::Event::PointerButton {
         pos,
-        button: egui::PointerButton::Primary,
+        button,
         pressed,
         modifiers: egui::Modifiers::NONE,
     };
-    vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+    vec![egui::Event::PointerMoved(pos), event(true), event(false)]
 }
 
 fn type_password(
@@ -701,7 +729,167 @@ fn peer(ip: &str, cost: &str) -> easytier_ui::Peer {
 }
 
 #[test]
-fn peer_columns_fit_typical_values_in_a_compact_view() {
+fn compact_nodes_fit_the_minimum_window_and_copy_only_the_address() {
+    let view = easytier_ui::Snapshot {
+        peers: vec![
+            easytier_ui::Peer {
+                id: Some(2),
+                hostname: "Teacher-Mac".into(),
+                protocol: "udp".into(),
+                latency: "21".into(),
+                loss: "1.5%".into(),
+                ..peer("10.1.2.3/24", "p2p")
+            },
+            peer("10.1.2.1/24", "local"),
+            peer("10.1.2.4/24", "relay(2)"),
+            peer("-", "-"),
+        ],
+    };
+    let context = egui::Context::default();
+    theme::install(&context);
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(MIN_WINDOW_WIDTH, SETUP_HEIGHT));
+    let mut detailed = false;
+    let rates = easytier_ui::inspect::PeerRates::from([(2, (Some(12300.0), Some(932400.0)))]);
+    let mut render = |events| {
+        let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+        render_ui(&context, input, |ui| {
+            egui::CentralPanel::default().frame(theme::dashboard_page()).show(ui, |ui| {
+                peers::table(
+                    ui,
+                    Some(&view),
+                    None,
+                    true,
+                    &Default::default(),
+                    Some(&rates),
+                    &mut detailed,
+                );
+            });
+        })
+    };
+    render(vec![]);
+    let compact = render(vec![]);
+    let bounds = |label| {
+        let (rect, clip) =
+            text_bounds(&compact, label).unwrap_or_else(|| panic!("missing {label}"));
+        assert!(
+            screen.contains_rect(rect) && clip.contains_rect(rect),
+            "clipped {label}: {rect:?} inside {clip:?}"
+        );
+        rect
+    };
+    for label in [
+        "主机名",
+        "虚拟 IPv4",
+        "远程",
+        "路由",
+        "协议",
+        "udp",
+        "延迟",
+        "21 ms",
+        "丢包",
+        "1.5%",
+        "上传速率",
+        "下载速率",
+        "12.3 kB/s",
+        "932.4 kB/s",
+        "中继",
+        "未知",
+        "P2P 直连 1",
+        "中继 1",
+        "列表",
+        "表格",
+    ] {
+        bounds(label);
+    }
+    assert!(bounds("本机").bottom() < bounds("P2P").top());
+    assert!(bounds("上传速率").bottom() <= bounds("下载速率").top());
+    assert!(bounds("12.3 kB/s").bottom() <= bounds("932.4 kB/s").top());
+    assert!(text_bounds(&compact, "Log").is_none());
+    for label in ["路由", "协议", "延迟", "丢包", "上传速率", "下载速率"] {
+        render(click_events(bounds(label).center()));
+        let sorted = render(vec![]);
+        let arrow = text_bounds(&sorted, "↑").unwrap().0;
+        assert!((arrow.center().y - bounds(label).center().y).abs() < 4.0, "{label}");
+    }
+    let name = bounds("Teacher-Mac").center();
+    render(click_events(name));
+    let details = render(vec![]);
+    assert!(text_bounds(&details, "udp").is_some());
+    assert!(text_bounds(&details, "NAT 类型").is_some());
+    render(click_events(name));
+    assert!(text_bounds(&render(vec![]), "NAT 类型").is_none());
+    let copy = render(click_events(bounds("10.1.2.3/24").center()));
+    assert!(copy.platform_output.commands.iter().any(|command| {
+        matches!(command, egui::OutputCommand::CopyText(ip) if ip == "10.1.2.3")
+    }));
+    assert!(text_bounds(&render(vec![]), "已复制").is_some());
+    render(click_events(bounds("表格").center()));
+    let full = render(vec![]);
+    for label in ["P2P", "udp", "Log", "relay(2)"] {
+        assert!(text_bounds(&full, label).is_some(), "missing {label}");
+    }
+    render(click_events(bounds("列表").center()));
+    assert!(text_bounds(&render(vec![]), "Log").is_none());
+}
+
+#[test]
+fn peer_headers_sort_numbers_pin_local_and_keep_unknowns_last() {
+    let mut view = easytier_ui::Snapshot {
+        peers: vec![
+            peer("10.0.0.1", "local"),
+            peer("10.0.0.10", "p2p"),
+            peer("10.0.0.2", "p2p"),
+            peer("-", "relay(2)"),
+        ],
+    };
+    for (id, node) in view.peers.iter_mut().enumerate() {
+        node.id = Some(id as u32);
+        node.hostname = format!("node-{id}");
+    }
+    view.peers[1].upload = "2 MB".into();
+    view.peers[2].upload = "90 kB".into();
+    let rates = [(1, (Some(900.0), None)), (2, (Some(12_000.0), None))].into();
+    let context = egui::Context::default();
+    theme::install(&context);
+    let render = |events| {
+        let screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 430.0)));
+        render_ui(&context, egui::RawInput { screen_rect, events, ..Default::default() }, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                peers::table(
+                    ui,
+                    Some(&view),
+                    None,
+                    false,
+                    &Default::default(),
+                    Some(&rates),
+                    &mut true,
+                );
+            });
+        })
+    };
+    render(vec![]);
+    let output = render(vec![]);
+    for label in ["900 B/s", "12.0 kB/s", "下载速率"] {
+        assert!(text_bounds(&output, label).is_some(), "missing {label}");
+    }
+    for (column, order) in [
+        ("虚拟 IPv4", [0, 2, 1, 3]),
+        ("虚拟 IPv4", [0, 1, 2, 3]),
+        ("虚拟 IPv4", [0, 1, 2, 3]),
+        ("累计发送", [0, 2, 1, 3]),
+        ("上传速率", [0, 1, 2, 3]),
+        ("上传速率", [0, 2, 1, 3]),
+        ("上传速率", [0, 1, 2, 3]),
+    ] {
+        render(click_events(text_bounds(&output, column).unwrap().0.center()));
+        let sorted = render(vec![]);
+        let ys = order.map(|id| text_bounds(&sorted, &format!("node-{id}")).unwrap().0.center().y);
+        assert!(ys.windows(2).all(|pair| pair[0] < pair[1]), "{column}: {ys:?}");
+    }
+}
+
+#[test]
+fn peer_details_fit_typical_values_at_default_width() {
     let view = easytier_ui::Snapshot {
         peers: vec![easytier_ui::Peer {
             hostname: "kong-MacAir.local".into(),
@@ -719,9 +907,9 @@ fn peer_columns_fit_typical_values_in_a_compact_view() {
     theme::install(&context);
     let screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(920.0, 430.0)));
     let render = || {
-        context.run(egui::RawInput { screen_rect, ..Default::default() }, |context| {
-            egui::CentralPanel::default().frame(theme::dashboard_page()).show(context, |ui| {
-                peers::table(ui, Some(&view), None, false, &Default::default());
+        render_ui(&context, egui::RawInput { screen_rect, ..Default::default() }, |ui| {
+            egui::CentralPanel::default().frame(theme::dashboard_page()).show(ui, |ui| {
+                peers::table(ui, Some(&view), None, false, &Default::default(), None, &mut true);
             });
         })
     };
@@ -740,6 +928,12 @@ fn peer_columns_fit_typical_values_in_a_compact_view() {
         "Symmetric",
         "2.7.1-abcdef0",
     ];
+    for (header, value) in
+        [("延迟", labels[5]), ("累计发送", labels[6]), ("累计接收", labels[7]), ("丢包", labels[8])]
+    {
+        let right = |label| text_bounds(&output, label).unwrap().0.right();
+        assert!((right(header) - right(value)).abs() < 2.0, "unaligned {header}");
+    }
     for (header, value) in [("虚拟 IPv4", labels[0]), ("主机名", labels[1])] {
         let left = |label| text_bounds(&output, label).unwrap().0.left();
         assert!((left(header) - left(value)).abs() < 2.0, "unaligned {header}");
@@ -765,9 +959,9 @@ fn peer_table_spreads_columns_evenly_when_resized() {
     theme::install(&context);
     let render = |width| {
         let screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 430.0)));
-        context.run(egui::RawInput { screen_rect, ..Default::default() }, |context| {
-            egui::CentralPanel::default().show(context, |ui| {
-                peers::table(ui, Some(&view), None, true, &Default::default());
+        render_ui(&context, egui::RawInput { screen_rect, ..Default::default() }, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                peers::table(ui, Some(&view), None, true, &Default::default(), None, &mut true);
             });
         })
     };
@@ -823,7 +1017,7 @@ fn peer_table_spreads_columns_evenly_when_resized() {
 }
 
 #[test]
-fn remote_menu_is_left_of_route_and_offers_both_directions() {
+fn remote_button_connects_on_click_and_shows_actions_on_right_click() {
     use easytier_ui::Snapshot;
 
     let view = Snapshot {
@@ -838,36 +1032,62 @@ fn remote_menu_is_left_of_route_and_offers_both_directions() {
         theme::install(&context);
         let render = |events| {
             let mut action = None;
-            let output = context.run(egui::RawInput { events, ..Default::default() }, |context| {
-                egui::CentralPanel::default().show(context, |ui| {
-                    action = peers::table(ui, Some(&view), None, enabled, &Default::default());
+            let output =
+                render_ui(&context, egui::RawInput { events, ..Default::default() }, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        action = peers::table(
+                            ui,
+                            Some(&view),
+                            None,
+                            enabled,
+                            &Default::default(),
+                            None,
+                            &mut false,
+                        );
+                    });
                 });
-            });
             (output, action)
         };
         render(vec![]);
         let (output, _) = render(vec![]);
-        let route = text_bounds(&output, "relay(2)").unwrap().0;
-        let buttons: Vec<_> = output
-            .shapes
-            .iter()
-            .filter_map(|shape| match &shape.shape {
-                Shape::Text(text) if text.galley.job.text == "远程" => {
-                    Some(text.visual_bounding_rect())
-                }
-                _ => None,
-            })
-            .collect();
-        assert_eq!(buttons.len(), if enabled { 2 } else { 1 });
+        let route = text_bounds(&output, "中继").unwrap().0;
+        let ip = text_bounds(&output, "10.144.77.2").unwrap().0.center();
+        let hover = render(vec![egui::Event::PointerMoved(route.center())]).0;
+        assert!(hover.shapes.iter().any(|shape| {
+            matches!(&shape.shape, Shape::Rect(band) if band.fill == theme::ROW_HOVER
+                && band.rect.contains(ip) && band.rect.contains(route.center()))
+        }));
+        let column = text_bounds(&output, "远程").unwrap().0;
+        let button = egui::pos2(column.center().x, route.center().y);
+        if !enabled {
+            assert!(render(click_events(button)).1.is_none());
+        }
+        render(pointer_click(ip, egui::PointerButton::Secondary));
+        let menu = render(vec![]).0;
+        assert_eq!(text_bounds(&menu, "控制对方").is_some(), enabled);
+        assert!(text_bounds(&menu, "查看详情").is_some());
+        let copy = text_bounds(&menu, "复制 IP").unwrap().0;
+        let (copied, action) = render(click_events(copy.center()));
+        assert!(action.is_none());
+        assert!(copied.platform_output.commands.iter().any(|command| {
+            matches!(command, egui::OutputCommand::CopyText(ip) if ip == "10.144.77.2")
+        }));
+        assert!(text_bounds(&render(vec![]).0, "已复制").is_some());
         if enabled {
-            let button = buttons[1];
-            assert!(button.right() < route.left());
-            assert!((button.center().y - route.center().y).abs() < 5.0);
-            render(click_events(button.center()));
+            let (_, action) = render(click_events(button));
+            assert!(matches!(action, Some(peers::RemoteAction::Connect(targets))
+                if targets.peer_ip().to_string() == "10.144.77.2"));
+            assert!(text_bounds(&render(vec![]).0, "复制邀请文字").is_none());
+
+            let (_, action) = render(pointer_click(button, egui::PointerButton::Secondary));
+            assert!(action.is_none());
             let (menu, _) = render(vec![]);
             assert!(text_bounds(&menu, "控制对方").is_some());
             assert!(text_bounds(&menu, "复制邀请文字").is_some());
-            let invite = text_bounds(&menu, "发邀请：请对方控制本机").unwrap().0;
+            let invite = text_bounds(&menu, "邀请对方控制本机").unwrap().0;
+            let control = text_bounds(&menu, "控制对方").unwrap().0;
+            assert!((invite.left() - control.left()).abs() < 1.0);
+            assert!((24.0..=31.0).contains(&(invite.center().y - control.center().y)));
             let (_, action) = render(click_events(invite.center()));
             assert!(matches!(action, Some(peers::RemoteAction::Invite(targets))
                 if targets.invitation().contains("--connect 10.144.77.1 --request-approval")));
@@ -889,32 +1109,63 @@ fn duplicate_local_address_is_not_shown_and_remote_waits_for_the_route_to_clear(
     };
     let context = egui::Context::default();
     theme::install(&context);
-    let render = |view: &Snapshot| {
-        context.run(egui::RawInput::default(), |context| {
-            egui::CentralPanel::default().show(context, |ui| {
-                peers::table(ui, Some(view), None, true, &Default::default());
+    let render = |view: &Snapshot, events| {
+        let mut action = None;
+        let output = render_ui(&context, egui::RawInput { events, ..Default::default() }, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                action =
+                    peers::table(ui, Some(view), None, true, &Default::default(), None, &mut true);
             });
-        })
+        });
+        (output, action)
     };
     for conflict in [true, false] {
-        render(&view);
-        let output = render(&view);
-        assert!(text_bounds(&output, "3 个可见节点").is_some());
+        render(&view, vec![]);
+        let (output, _) = render(&view, vec![]);
+        for label in ["3 个可见节点", "P2P 直连 1", "中继 1"] {
+            assert!(text_bounds(&output, label).is_some(), "missing {label}");
+        }
         assert!(text_bounds(&output, "relay(3)").is_none());
-        assert_eq!(
-            output
-                .shapes
-                .iter()
-                .filter(|shape| {
-                    matches!(&shape.shape, Shape::Text(text) if text.galley.job.text == "远程")
-                })
-                .count(),
-            if conflict { 1 } else { 2 },
-        );
+        let x = text_bounds(&output, "远程").unwrap().0.center().x;
+        let y = text_bounds(&output, "relay(2)").unwrap().0.center().y;
+        let (_, action) = render(&view, click_events(egui::pos2(x, y)));
+        assert_eq!(matches!(action, Some(peers::RemoteAction::Connect(_))), !conflict);
         if conflict {
             view.peers.pop();
         }
     }
+}
+
+#[test]
+fn remote_launch_suppresses_double_clicks_and_reports_only_process_start() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let view =
+        easytier_ui::Snapshot { peers: vec![peer("10.0.0.1", "local"), peer("10.0.0.2", "p2p")] };
+    let target = remote::Targets::for_peer(&view, &view.peers[1]).unwrap();
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    let launch = || {
+        handoff::open(&ctx, target, |_| {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+    };
+    launch();
+    launch();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let output = render_ui(&ctx, egui::RawInput::default(), |_| handoff::show(&ctx));
+        if text_bounds(&output, "RustDesk 已启动 · 10.0.0.2，请在 RustDesk 中查看连接状态")
+            .is_some()
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "missing launch feedback");
+        std::thread::yield_now();
+    }
+    launch();
+    assert_eq!(CALLS.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -924,11 +1175,12 @@ fn remote_invitation_requires_a_local_choice() {
         theme::install(&context);
         let render = |events| {
             let mut result = None;
-            let output = context.run(egui::RawInput { events, ..Default::default() }, |context| {
-                egui::CentralPanel::default().show(context, |ui| {
-                    result = invitations::prompt(ui, "对方设备", "10.144.77.2");
+            let output =
+                render_ui(&context, egui::RawInput { events, ..Default::default() }, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        result = invitations::prompt(ui, "对方设备", "10.144.77.2");
+                    });
                 });
-            });
             (output, result)
         };
         render(vec![]);
@@ -967,9 +1219,9 @@ fn punch_log_opens_details_for_the_matching_peer() {
     theme::install(&context);
     let screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(560.0, 430.0)));
     let render = |events| {
-        context.run(egui::RawInput { screen_rect, events, ..Default::default() }, |context| {
-            egui::CentralPanel::default().show(context, |ui| {
-                peers::table(ui, Some(&view), None, false, &logs);
+        render_ui(&context, egui::RawInput { screen_rect, events, ..Default::default() }, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                peers::table(ui, Some(&view), None, false, &logs, None, &mut true);
             });
         })
     };
@@ -977,9 +1229,8 @@ fn punch_log_opens_details_for_the_matching_peer() {
     render(vec![]);
     let output = render(vec![]);
     let header = text_bounds(&output, "Log").unwrap().0;
-    let latency = text_bounds(&output, "延迟").unwrap().0;
-    let log_column = header.left() - 4.0..latency.left() - 4.0;
-    assert!(log_column.end - log_column.start < 60.0);
+    // Latency is right-aligned; use the centered Log header as the column anchor.
+    let log_column = header.center().x - 20.0..header.center().x + 20.0;
     let log_text: Vec<_> = output
         .shapes
         .iter()
@@ -1015,7 +1266,7 @@ fn punch_log_opens_details_for_the_matching_peer() {
 
     for (text, route) in log_text[3..5].iter().zip(["当前路由：relay(3)", "当前路由：relay(4)"])
     {
-        render(click_events(header.center()));
+        render(click_events(egui::pos2(4.0, 4.0)));
         render(vec![]);
         render(click_events(text.visual_bounding_rect().center()));
         let details = render(vec![]);
@@ -1033,8 +1284,8 @@ fn punch_alert_shows_details_and_retry_only_when_there_is_an_error() {
     let failure = PunchFailure { errors: [(error, 1)].into() };
     for has_error in [false, true] {
         let context = egui::Context::default();
-        let output = context.run(egui::RawInput::default(), |context| {
-            egui::CentralPanel::default().show(context, |ui| {
+        let output = render_ui(&context, egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 let failures = has_error.then_some((20, "kong-mac", &failure));
                 assert!(peers::punch_alerts(ui, failures.into_iter()).is_none());
             });
@@ -1052,10 +1303,10 @@ fn punch_alert_shows_details_and_retry_only_when_there_is_an_error() {
 fn system_chinese_font_renders_without_owning_the_font_bytes() {
     let context = egui::Context::default();
     theme::install(&context);
-    let _ = context.run(egui::RawInput::default(), |context| {
-        context.fonts_mut(|fonts| {
+    render_ui(&context, egui::RawInput::default(), |ui| {
+        ui.ctx().fonts_mut(|fonts| {
             let data = &fonts.definitions().font_data["system-cjk"];
-            assert!(matches!(&data.font, std::borrow::Cow::Borrowed(_)));
+            assert!(std::ptr::eq(data.bytes(), theme::system_font().unwrap().bytes()));
             assert!(fonts.has_glyphs(&egui::FontId::proportional(14.0), "连接　香港　網路"));
         });
     });
@@ -1074,12 +1325,13 @@ fn render_connection_page(app: &mut App, size: [f32; 2]) -> FullOutput {
     let screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, size.into()));
     let context = egui::Context::default();
     theme::install(&context);
-    context.run(
+    render_ui(
+        &context,
         egui::RawInput { screen_rect, system_theme: Some(egui::Theme::Dark), ..Default::default() },
-        |context| {
+        |ui| {
             egui::CentralPanel::default()
                 .frame(theme::page())
-                .show(context, |ui| app.connection_page(ui, &mut settings::Panel::default()));
+                .show(ui, |ui| app.connection_page(ui, &mut settings::Panel::default()));
         },
     )
 }

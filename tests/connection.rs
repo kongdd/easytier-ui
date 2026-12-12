@@ -91,7 +91,7 @@ fn blank_hostname_uses_the_core_default() {
 
 #[cfg(unix)]
 mod unix {
-    use easytier_ui::connection::{Connection, Status};
+    use easytier_ui::connection::{Connection, Refresh, Status};
     use std::{
         fs,
         net::TcpListener,
@@ -227,6 +227,11 @@ esac
         let cached = connection.snapshot().unwrap();
         assert_eq!(cached.peers.len(), 2);
         assert_eq!(cached.local().unwrap().cidr, "10.0.0.1/24");
+        connection.refresh_now();
+        until(|| {
+            connection.poll().unwrap();
+            matches!(connection.manual_refresh(), Refresh::Finished { success: false, .. })
+        });
 
         let active = dir.path().join("active");
         let state = fs::read_to_string(&active).unwrap();
@@ -235,8 +240,9 @@ esac
         connection.refresh_now();
         until(|| {
             connection.poll().unwrap();
-            !connection.refresh_failed()
+            matches!(connection.manual_refresh(), Refresh::Finished { success: true, .. })
         });
+        assert!(!connection.refresh_failed());
         assert_eq!(connection.snapshot().unwrap().local().unwrap().hostname, "已更新");
 
         let pid = fs::read_to_string(profile.with_extension("toml.pid")).unwrap();
@@ -244,6 +250,7 @@ esac
         assert_eq!(connection.status(), Status::Stopped);
         assert!(connection.snapshot().is_none());
         assert!(!connection.refresh_failed());
+        assert_eq!(connection.manual_refresh(), Refresh::Idle);
         assert!(!process_alive(&pid));
         assert_eq!(fs::read_to_string(profile).unwrap(), original);
     }

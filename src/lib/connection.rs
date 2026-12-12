@@ -7,13 +7,14 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 #[path = "peer_monitor.rs"]
 mod monitor;
 #[path = "punch.rs"]
 mod punch;
+pub use monitor::Refresh;
 pub use punch::{PunchError, PunchFailure};
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
@@ -166,6 +167,21 @@ impl Connection {
         self.active.as_ref()?.sample.snapshot.as_deref()
     }
 
+    /// Wall-clock start and monotonic elapsed time since a remote route became available.
+    pub fn connection_time(&self) -> Option<(SystemTime, Duration)> {
+        let (start, since) = self.active.as_ref()?.sample.joined_at?;
+        Some((start, since.elapsed()))
+    }
+
+    /// Estimated upload and download in bytes per second across direct tunnels.
+    pub fn transfer_rates(&self) -> crate::inspect::Rates {
+        self.active.as_ref().map(|active| active.sample.rates).unwrap_or_default()
+    }
+
+    pub fn peer_rates(&self) -> Option<&crate::inspect::PeerRates> {
+        Some(&self.active.as_ref()?.sample.peer_rates)
+    }
+
     /// Only report conflicts that persist across fresh samples.
     pub fn persistent_local_ipv4_conflict(&self) -> Option<Ipv4Addr> {
         self.active.as_ref()?.sample.persistent_conflict
@@ -175,7 +191,11 @@ impl Connection {
         self.active.as_ref().is_some_and(|active| active.sample.failed)
     }
 
-    /// Wake the poller; repeated clicks queue at most one additional query.
+    pub fn manual_refresh(&self) -> Refresh {
+        self.active.as_ref().map_or(Refresh::Idle, |active| active.sample.manual)
+    }
+
+    /// Wake the poller; coalesce clicks until the requested query completes.
     pub fn refresh_now(&self) {
         if let Some(monitor) = self.active.as_ref().and_then(|active| active.monitor.as_ref()) {
             monitor.refresh_now();

@@ -1,4 +1,5 @@
 use super::*;
+use crate::desktop::tests::render_ui;
 use egui::{FullOutput, Shape};
 
 #[test]
@@ -26,8 +27,8 @@ fn summarizes_status_for_the_settings_overview() {
         (Some(Err(io::Error::other("无法读取配置"))), "当前状态：未知"),
     ] {
         let rustdesk = RustDesk { result, ..Default::default() };
-        let output = egui::Context::default().run(egui::RawInput::default(), |context| {
-            egui::CentralPanel::default().show(context, |ui| {
+        let output = render_ui(&egui::Context::default(), egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 super::super::overview(ui, &rustdesk, &mut startup, &mut None);
             });
         });
@@ -51,8 +52,8 @@ fn does_not_offer_a_change_before_the_state_is_known() {
 
 fn render(result: Option<io::Result<bool>>) -> FullOutput {
     let mut page = RustDesk { result, ..Default::default() };
-    egui::Context::default().run(egui::RawInput::default(), |context| {
-        egui::CentralPanel::default().show(context, |ui| {
+    render_ui(&egui::Context::default(), egui::RawInput::default(), |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             page.show(ui);
         });
     })

@@ -51,7 +51,7 @@ impl Snapshot {
 
     pub fn has_route_to(&self, ip: Ipv4Addr) -> bool {
         let mut routes = self.peers.iter().filter(|p| p.ipv4() == Some(ip));
-        routes.next().is_some_and(|p| usable_cost(&p.cost)) && routes.next().is_none()
+        routes.next().is_some_and(Peer::has_route) && routes.next().is_none()
     }
 
     /// The local IPv4 address, if a non-local route also advertises it.
@@ -70,8 +70,19 @@ impl Snapshot {
         local.into_iter().chain(remotes)
     }
 
+    /// Visible nodes (including this host), direct routes and relayed routes.
+    pub fn route_counts(&self) -> (usize, usize, usize) {
+        let (mut nodes, mut direct, mut relay) = (0, 0, 0);
+        for peer in self.visible_peers() {
+            nodes += 1;
+            direct += usize::from(peer.is_direct());
+            relay += usize::from(peer.is_relay());
+        }
+        (nodes, direct, relay)
+    }
+
     pub fn joined(&self) -> bool {
-        self.visible_peers().any(|peer| !peer.is_local() && usable_cost(&peer.cost))
+        self.visible_peers().any(Peer::has_route)
     }
 }
 
@@ -136,30 +147,33 @@ impl Peer {
         self.cost.trim().eq_ignore_ascii_case("local")
     }
 
+    fn has_route(&self) -> bool {
+        self.route_hops().is_some()
+    }
+
+    pub fn is_direct(&self) -> bool {
+        self.cost.trim() == "p2p"
+    }
+
     /// Whether this peer is reached through a relay rather than directly.
     pub fn is_relay(&self) -> bool {
-        is_relay(&self.cost)
+        self.route_hops().is_some_and(|n| n > 1)
+    }
+
+    pub fn route_hops(&self) -> Option<u32> {
+        if self.is_direct() {
+            return Some(1);
+        }
+        self.cost.trim().strip_prefix("relay(")?.strip_suffix(')')?.parse().ok().filter(|n| *n > 1)
     }
 
     fn advertises(&self, ip: Ipv4Addr) -> bool {
         !self.is_local() && self.ipv4() == Some(ip)
     }
 
-    fn ipv4(&self) -> Option<Ipv4Addr> {
+    pub fn ipv4(&self) -> Option<Ipv4Addr> {
         self.ip.trim().split('/').next()?.parse().ok()
     }
-}
-
-fn usable_cost(cost: &str) -> bool {
-    cost.trim() == "p2p" || is_relay(cost)
-}
-
-fn is_relay(cost: &str) -> bool {
-    cost.trim()
-        .strip_prefix("relay(")
-        .and_then(|s| s.strip_suffix(')'))
-        .and_then(|s| s.parse::<u32>().ok())
-        .is_some_and(|hops| hops > 1)
 }
 
 impl fmt::Display for Snapshot {

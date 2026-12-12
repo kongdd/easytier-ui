@@ -1,5 +1,8 @@
 use eframe::egui::{self, Color32, Frame, RichText, Stroke};
-use std::path::Path;
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 
 pub const SUCCESS: Color32 = Color32::from_rgb(21, 115, 63);
 pub const WARNING: Color32 = Color32::from_rgb(146, 87, 0);
@@ -7,6 +10,7 @@ pub const MUTED: Color32 = Color32::from_rgb(77, 96, 122);
 pub const SURFACE: Color32 = Color32::from_rgb(247, 249, 252);
 pub const BORDER: Color32 = Color32::from_rgb(224, 230, 239);
 pub const TABLE_HEADER: Color32 = Color32::from_rgb(237, 242, 249);
+pub const ROW_HOVER: Color32 = Color32::from_rgb(228, 239, 255);
 pub const INK: Color32 = Color32::from_rgb(23, 34, 54);
 pub const BLUE: Color32 = Color32::from_rgb(35, 83, 183);
 const INPUT_FILL: Color32 = Color32::from_rgb(248, 250, 253);
@@ -157,6 +161,21 @@ pub fn field(
     .inner
 }
 
+pub fn copy(ui: &egui::Ui, id: egui::Id, value: &str) {
+    ui.ctx().copy_text(value.into());
+    ui.data_mut(|data| data.insert_temp(id, Instant::now() + Duration::from_secs(2)));
+    ui.ctx().request_repaint();
+}
+
+pub fn recently_copied(ui: &egui::Ui, id: egui::Id) -> bool {
+    let until = ui.data(|data| data.get_temp::<Instant>(id));
+    if let Some(delay) = until.and_then(|time| time.checked_duration_since(Instant::now())) {
+        ui.ctx().request_repaint_after(delay);
+        return true;
+    }
+    false
+}
+
 pub fn hint(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).small().color(MUTED));
 }
@@ -176,6 +195,20 @@ pub fn profile_summary(ui: &mut egui::Ui, network: &str, path: &Path) {
 pub fn caption(ui: &mut egui::Ui, label: &str, value: &str) {
     ui.label(RichText::new(label).small().color(MUTED));
     ui.add(egui::Label::new(RichText::new(value).strong()).truncate()).on_hover_text(value);
+}
+
+pub fn feedback(ctx: &egui::Context, anchor: egui::Align2, message: &str, color: Color32) {
+    let offset = if anchor == egui::Align2::CENTER_TOP { 8.0 } else { -8.0 };
+    egui::Area::new(egui::Id::unique(("feedback", anchor)))
+        .anchor(anchor, [0.0, offset])
+        .order(egui::Order::Foreground)
+        .interactable(false)
+        .show(ctx, |ui| {
+            ui.set_max_width(440.0);
+            card().inner_margin(9).show(ui, |ui| {
+                ui.colored_label(color, message);
+            });
+        });
 }
 
 pub fn notice(ui: &mut egui::Ui, message: &str) {
@@ -199,7 +232,7 @@ fn load_font(context: &egui::Context) {
 }
 
 #[cfg(target_os = "macos")]
-fn system_font() -> Option<egui::FontData> {
+pub(super) fn system_font() -> Option<egui::FontData> {
     use memmap2::Mmap;
     use std::{fs::File, sync::OnceLock};
 

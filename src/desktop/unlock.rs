@@ -12,11 +12,11 @@ pub(super) struct Form {
 }
 
 impl Form {
-    pub(super) fn show(&mut self, context: &egui::Context, login: &mut io::Result<Login>) -> bool {
+    pub(super) fn show(&mut self, ui: &mut egui::Ui, login: &mut io::Result<Login>) -> bool {
         let login = login.as_mut();
         egui::CentralPanel::default()
             .frame(theme::page())
-            .show(context, |ui| {
+            .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .show(ui, |ui| {
                         ui.add_space(16.0);

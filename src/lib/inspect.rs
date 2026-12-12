@@ -45,13 +45,47 @@ pub fn credentials(cli: Command, rpc: SocketAddr) -> io::Result<Vec<Credential>>
         .map_err(|_| io::Error::other("无法识别授权列表；多实例时请指定实例"))
 }
 
+/// Upload and download in bytes per second. Missing counters are not zero traffic.
+pub type Rates = (Option<f64>, Option<f64>);
+pub type PeerRates = std::collections::HashMap<u32, Rates>;
+
+/// Relayed peers share the next hop's counters; only direct tunnels are measurable.
+pub(crate) fn link_rates(before: &Snapshot, after: &Snapshot, elapsed: Duration) -> PeerRates {
+    let previous: std::collections::HashMap<_, _> =
+        before.visible_peers().filter(|p| p.is_direct()).filter_map(|p| Some((p.id?, p))).collect();
+    let mut rates = PeerRates::new();
+    for peer in after.visible_peers().filter(|p| p.is_direct()) {
+        let Some(id) = peer.id else { continue };
+        let Some(old) = previous.get(&id) else { continue };
+        let up = bytes_per_second(&old.upload, &peer.upload, elapsed);
+        let down = bytes_per_second(&old.download, &peer.download, elapsed);
+        if up.is_some() || down.is_some() {
+            rates.insert(id, (up, down));
+        }
+    }
+    rates
+}
+
+pub(crate) fn total_rates(rates: &PeerRates) -> Rates {
+    let mut total = Rates::default();
+    for &(up, down) in rates.values() {
+        if let Some(n) = up {
+            *total.0.get_or_insert(0.0) += n;
+        }
+        if let Some(n) = down {
+            *total.1.get_or_insert(0.0) += n;
+        }
+    }
+    total
+}
+
 /// Approximate B/s: upstream peer JSON already rounds the byte counters.
 pub fn bytes_per_second(before: &str, after: &str, elapsed: Duration) -> Option<f64> {
     let delta = bytes(after)? - bytes(before)?;
     (delta >= 0.0 && !elapsed.is_zero()).then(|| delta / elapsed.as_secs_f64())
 }
 
-fn bytes(text: &str) -> Option<f64> {
+pub fn bytes(text: &str) -> Option<f64> {
     let mut parts = text.split_whitespace();
     let value = parts.next()?.parse::<f64>().ok()?;
     let scale = match parts.next().unwrap_or("B") {

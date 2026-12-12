@@ -1,4 +1,5 @@
 mod classroom;
+mod handoff;
 mod invitations;
 mod peers;
 mod settings;
@@ -10,7 +11,7 @@ mod unlock;
 mod tests;
 
 use easytier_ui::{
-    connection::{Connection, Status},
+    connection::{Connection, Refresh, Status},
     login::Login,
     profile::{Draft, ProfileInfo, default_profile, system_hostname},
     remote,
@@ -36,6 +37,7 @@ struct App {
     error: Option<String>,
     invitations: invitations::Panel,
     fitted_height: Option<f32>,
+    window: startup::Window,
 }
 
 impl App {
@@ -96,6 +98,14 @@ impl App {
             ui.spacing_mut().interact_size.y = 26.0;
             ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
             theme::status(ui, label, accent);
+            if let Some((_, elapsed)) = self.connection.connection_time() {
+                let secs = elapsed.as_secs();
+                let clock =
+                    format!("连接时长  {:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60);
+                ui.label(RichText::new(clock).color(theme::MUTED));
+                peers::transfer_rates(ui, self.connection.transfer_rates());
+                ui.ctx().request_repaint_after(Duration::from_secs(secs + 1) - elapsed);
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 settings.button(ui);
                 self.connection_controls(ui, status);
@@ -115,44 +125,52 @@ impl App {
         let running = status == Status::Running;
         if ui.button(if running { "断开" } else { "取消" }).clicked() {
             self.connection.disconnect();
-        } else if running && ui.button("刷新节点").clicked() {
-            self.connection.refresh_now();
+        } else if running {
+            let state = self.connection.manual_refresh();
+            let label = match state {
+                Refresh::Pending => "刷新中…",
+                Refresh::Finished { at, success } if at.elapsed() < Duration::from_secs(2) => {
+                    ui.ctx()
+                        .request_repaint_after(Duration::from_secs(2).saturating_sub(at.elapsed()));
+                    if success { "已刷新" } else { "刷新失败" }
+                }
+                _ => "刷新节点",
+            };
+            if ui.add_enabled(state != Refresh::Pending, egui::Button::new(label)).clicked() {
+                self.connection.refresh_now();
+                ui.ctx().request_repaint();
+            }
         }
     }
 
     fn connection_page(&mut self, ui: &mut egui::Ui, settings: &mut settings::Panel) {
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.vertical_centered(|ui| {
-                let width = ui.available_width().min(920.0);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(width, 0.0),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("连接网络").size(28.0).strong());
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    settings.button(ui);
-                                    theme::offline_badge(ui);
-                                },
-                            );
-                        });
-                        theme::hint(ui, "使用 TOML 配置加入 EasyTier 虚拟网络。");
-                        ui.add_space(18.0);
-                        self.form(ui);
-                    },
-                );
+            theme::centered(ui, 920.0, |ui| {
+                ui.horizontal(|ui| {
+                    theme::title(ui, "组网管理");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        settings.button(ui);
+                        theme::offline_badge(ui);
+                    });
+                });
+                let hint = if self.selected.is_some() {
+                    "已载入配置。请核对组网名称和本机名称后连接。"
+                } else {
+                    "填写下方信息新建组网，或导入已有的 TOML 配置。"
+                };
+                theme::hint(ui, hint);
+                ui.add_space(10.0);
+                self.form(ui);
             });
         });
     }
 
     fn form(&mut self, ui: &mut egui::Ui) {
-        theme::card().inner_margin(24).show(ui, |ui| {
+        theme::card().inner_margin(18).show(ui, |ui| {
             self.form_heading(ui);
-            ui.add_space(14.0);
+            ui.separator();
             self.profile_fields(ui);
-            ui.add_space(14.0);
+            ui.add_space(6.0);
             self.connect_action(ui);
         });
     }
@@ -222,7 +240,8 @@ impl App {
         let view = self.connection.snapshot();
         let local = view.and_then(|view| view.local());
         let network = self.selected.as_ref().map_or("—", |(_, profile)| profile.network());
-        peers::summary(ui, network, local, &self.draft.hostname);
+        let started = self.connection.connection_time().map(|(start, _)| start);
+        peers::summary(ui, network, local, &self.draft.hostname, started);
         ui.add_space(5.0);
         if let Some(ip) = self.connection.persistent_local_ipv4_conflict() {
             theme::notice(ui, &format!("本机地址 {ip} 持续冲突，请检查组网地址配置。"));
@@ -246,16 +265,24 @@ impl App {
             _ if view.is_none() => Some("正在读取节点…"),
             _ => None,
         };
+        self.invitations.feedback(ui);
         let remote_enabled =
             remote::ready(&self.connection, self.selected.as_ref().map(|(_, profile)| profile));
         let logs = self.connection.punch_failures().map(|(id, _, err)| (id, err)).collect();
-        if let Some(action) = peers::table(ui, view, hint, remote_enabled, &logs) {
+        if let Some(action) = peers::table(
+            ui,
+            view,
+            hint,
+            remote_enabled,
+            &logs,
+            self.connection.peer_rates(),
+            &mut self.window.detailed,
+        ) {
             self.remote_action(ui.ctx(), action);
         }
         if let Some(peer) = retry {
             self.error = self.connection.retry_punch(peer).err().map(|err| err.to_string());
         }
-        self.invitations.feedback(ui);
         if let Some(error) = &self.error {
             theme::notice(ui, error);
         }
@@ -265,7 +292,7 @@ impl App {
         self.error = None;
         match action {
             peers::RemoteAction::Connect(targets) => {
-                self.error = targets.connect().err().map(|err| err.to_string());
+                handoff::open(context, targets, remote::Targets::connect);
             }
             peers::RemoteAction::Invite(targets) => self.invitations.send(context, targets),
             peers::RemoteAction::CopyInvite(targets) => self.invitations.copy(context, targets),
@@ -275,13 +302,10 @@ impl App {
     fn show_invites(&mut self, context: &egui::Context) {
         let profile = self.selected.as_ref().map(|(_, profile)| profile);
         let view = self.connection.snapshot().filter(|_| remote::ready(&self.connection, profile));
-        if let Err(err) = self.invitations.show(context, view) {
-            self.error = Some(err.to_string());
-            context.request_repaint();
-        }
+        self.invitations.show(context, view);
     }
 
-    fn show(&mut self, context: &egui::Context, settings: &mut settings::Panel) {
+    fn show(&mut self, ui: &mut egui::Ui, settings: &mut settings::Panel) {
         if let Err(error) = self.connection.poll() {
             self.error = Some(error.to_string());
         }
@@ -290,35 +314,43 @@ impl App {
         let frame = if show_setup { theme::page() } else { theme::dashboard_page() };
         let content_height = egui::CentralPanel::default()
             .frame(frame)
-            .show(context, |ui| {
+            .show(ui, |ui| {
                 if show_setup {
                     self.connection_page(ui, settings);
                     return None;
                 }
                 self.header(ui, settings);
                 ui.add_space(3.0);
-                let top = ui.next_widget_position().y - context.content_rect().top();
+                let top = ui.next_widget_position().y - ui.ctx().content_rect().top();
                 let panel = egui::ScrollArea::vertical().show(ui, |ui| self.dashboard(ui));
                 Some(top + panel.content_size.y + f32::from(frame.inner_margin.bottom))
             })
             .inner;
-        fit_window(context, &mut self.fitted_height, content_height);
+        let height = content_height.map(|height| self.window.dashboard_height.unwrap_or(height));
+        fit_window(ui.ctx(), &mut self.fitted_height, height, self.window.height);
         if let Some(delay) = connection_poll_delay(self.connection.status()) {
-            context.request_repaint_after(delay);
+            ui.ctx().request_repaint_after(delay);
         }
     }
 }
 
-fn fit_window(context: &egui::Context, previous: &mut Option<f32>, content_height: Option<f32>) {
-    let (fixed, monitor) = context.input(|input| {
-        let viewport = input.viewport();
-        let fixed = [viewport.fullscreen, viewport.maximized, viewport.minimized];
-        (fixed.contains(&Some(true)), viewport.monitor_size)
-    });
-    if fixed {
+fn fixed_window(context: &egui::Context) -> bool {
+    context.input(|input| {
+        let v = input.viewport();
+        [v.fullscreen, v.maximized, v.minimized].contains(&Some(true))
+    })
+}
+
+fn fit_window(
+    context: &egui::Context,
+    previous: &mut Option<f32>,
+    content_height: Option<f32>,
+    normal_height: f32,
+) {
+    if fixed_window(context) {
         return;
     }
-
+    let monitor = context.input(|input| input.viewport().monitor_size);
     let limit = monitor.map_or(SETUP_HEIGHT, |size| size.y * 0.8).max(MIN_DASHBOARD_HEIGHT);
     let fitted = content_height.map(|height| height.ceil().clamp(MIN_DASHBOARD_HEIGHT, limit));
     // A manual resize persists until the fitted content height changes.
@@ -335,7 +367,7 @@ fn fit_window(context: &egui::Context, previous: &mut Option<f32>, content_heigh
     *previous = fitted;
 
     let size = context.content_rect().size();
-    let height = fitted.unwrap_or_else(|| size.y.max(SETUP_HEIGHT));
+    let height = fitted.unwrap_or_else(|| normal_height.max(SETUP_HEIGHT));
     if (height - size.y).abs() >= 1.0 {
         context.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(size.x, height)));
     }
@@ -367,6 +399,7 @@ struct Desktop {
     page: Page,
     settings: settings::Panel,
     startup_profile: Option<Option<PathBuf>>,
+    last_height: Option<f32>,
 }
 
 impl Desktop {
@@ -391,6 +424,7 @@ impl Desktop {
             page,
             settings: settings::Panel::default(),
             startup_profile: Some(profile),
+            last_height: None,
         }
     }
 
@@ -408,15 +442,15 @@ impl Desktop {
         self.app.error = result.err().map(|err| err.to_string());
     }
 
-    fn menu(&mut self, context: &egui::Context) {
+    fn menu(&mut self, ui: &mut egui::Ui) {
         let classroom = matches!(self.page, Page::Classroom);
         let frame = egui::Frame::new()
             .fill(egui::Color32::WHITE)
             .inner_margin(egui::Margin::symmetric(20, 6));
-        let (class_clicked, admin_clicked) = egui::TopBottomPanel::top("sections")
+        let (class_clicked, admin_clicked) = egui::Panel::top("sections")
             .frame(frame)
             .show_separator_line(false)
-            .show(context, |ui| {
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     theme::wordmark(ui);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -446,34 +480,48 @@ impl Desktop {
         }
     }
 
-    fn show(&mut self, context: &egui::Context) {
-        self.menu(context);
+    fn show(&mut self, ui: &mut egui::Ui) {
+        self.menu(ui);
         match &mut self.page {
             Page::Classroom => {
-                fit_window(context, &mut self.app.fitted_height, None);
-                self.classroom.show(context, &mut self.app.connection);
+                fit_window(ui.ctx(), &mut self.app.fitted_height, None, self.app.window.height);
+                self.classroom.show(ui, &mut self.app.connection);
             }
             Page::Locked(unlock) => {
-                if unlock.show(context, &mut self.login) {
+                if unlock.show(ui, &mut self.login) {
                     self.admin_unlocked = true;
                     self.enter();
-                    context.request_repaint();
+                    ui.ctx().request_repaint();
                 }
             }
             Page::Admin => {
-                self.app.show(context, &mut self.settings);
+                self.app.show(ui, &mut self.settings);
                 if let Ok(login) = &self.login {
-                    self.settings.show(context, login, &mut self.startup);
+                    self.settings.show(ui.ctx(), login, &mut self.startup);
                 }
-                self.app.show_invites(context);
+                self.app.show_invites(ui.ctx());
             }
         }
+        handoff::show(ui.ctx());
     }
 }
 
 impl eframe::App for Desktop {
-    fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
-        self.show(context);
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let size = ui.ctx().content_rect().size();
+        if !fixed_window(ui.ctx()) && (self.app.fitted_height.is_some() || size.y >= SETUP_HEIGHT) {
+            let previous = self.last_height.replace(size.y);
+            self.app.window.resized(size.x, size.y, previous, self.app.fitted_height);
+        }
+        self.show(ui);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Err(err) =
+            local_data_file("window.json").and_then(|path| self.app.window.save(&path))
+        {
+            eprintln!("无法保存窗口设置：{err}");
+        }
     }
 }
 
@@ -512,7 +560,6 @@ fn viewport() -> io::Result<egui::ViewportBuilder> {
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../assets/icon.png"))
         .map_err(io::Error::other)?;
     Ok(egui::ViewportBuilder::default()
-        .with_inner_size([960.0, 490.0])
         .with_min_inner_size([MIN_WINDOW_WIDTH, SETUP_HEIGHT])
         .with_icon(icon))
 }
@@ -536,7 +583,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         bundle_resources(&core).map_or_else(|| core.with_file_name(config), |dir| dir.join(config));
     core.set_file_name(format!("easytier-core{}", env::consts::EXE_SUFFIX));
     let system_hostname = system_hostname();
-    let options = eframe::NativeOptions { viewport: viewport()?, ..Default::default() };
+    let window =
+        local_data_file("window.json").map(|path| startup::Window::load(&path)).unwrap_or_default();
+    let viewport = viewport()?
+        .with_inner_size([window.width.max(MIN_WINDOW_WIDTH), window.height.max(SETUP_HEIGHT)]);
+    let options = eframe::NativeOptions { viewport, ..Default::default() };
     eframe::run_native(
         "EasyTier UI",
         options,
@@ -552,6 +603,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 error: None,
                 invitations: invitations::Panel::default(),
                 fitted_height: None,
+                window,
             };
             let login = local_data_file("login").and_then(Login::open);
             let startup = local_data_file("startup").and_then(Startup::open);

@@ -82,17 +82,17 @@ impl Panel {
         self.form.courses = None;
     }
 
-    pub(super) fn show(&mut self, context: &egui::Context, connection: &mut Connection) {
+    pub(super) fn show(&mut self, ui: &mut egui::Ui, connection: &mut Connection) {
         if let Err(err) = connection.poll() {
             self.session = None;
             self.error = Some(err.to_string());
         }
         self.poll_request(connection);
-        self.poll_lease(context, connection);
+        self.poll_lease(ui.ctx(), connection);
         if let Some(delay) = connection_poll_delay(connection.status()) {
-            context.request_repaint_after(delay);
+            ui.ctx().request_repaint_after(delay);
         }
-        egui::CentralPanel::default().frame(theme::page()).show(context, |ui| {
+        egui::CentralPanel::default().frame(theme::page()).show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.add_space(8.0);
                 theme::centered(ui, 840.0, |ui| self.content(ui, connection));
@@ -117,7 +117,8 @@ impl Panel {
                     self.disconnect(connection);
                 }
             } else if let Some(target) = target {
-                self.error = target.request_approval().err().map(|err| err.to_string());
+                self.error = None;
+                super::handoff::open(ui.ctx(), target, Targets::request_approval);
             }
         } else if let Some(action) =
             ui.add_enabled_ui(!pending, |ui| entry(ui, &mut self.form)).inner
@@ -454,7 +455,9 @@ fn roster_row(ui: &mut egui::Ui, member: Member<'_>, route: Targets, relay: bool
         egui::Layout::right_to_left(egui::Align::Center),
         |ui| {
             let assist = ui.button("远程协助").clicked();
-            theme::hint(ui, if relay { "Relay" } else { "P2P" });
+            let (path, color) =
+                if relay { ("中继", theme::WARNING) } else { ("直连", theme::SUCCESS) };
+            theme::status(ui, path, color);
             ui.label(RichText::new(route.peer_ip().to_string()).monospace().color(theme::BLUE));
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.add(egui::Label::new(RichText::new(&label).size(14.0)).truncate())

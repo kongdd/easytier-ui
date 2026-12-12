@@ -1,19 +1,39 @@
 //! A session owns one background poller, independent of window redraws.
 use super::{Launch, Wake, desktop_command, punch};
-use crate::{Peer, Snapshot, parse_peers, query_json};
+use crate::{
+    Peer, Snapshot,
+    inspect::{self, PeerRates, Rates},
+    parse_peers, query_json,
+};
 use std::{
     io,
     net::Ipv4Addr,
     path::Path,
     sync::{Arc, Mutex, mpsc},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 const CONFLICT_GRACE: Duration = Duration::from_secs(15);
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum Refresh {
+    #[default]
+    Idle,
+    Pending,
+    Finished {
+        at: Instant,
+        success: bool,
+    },
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Sample {
+    pub manual: Refresh,
+    pub joined_at: Option<(SystemTime, Instant)>,
+    pub rates: Rates,
+    pub peer_rates: Arc<PeerRates>,
+    sampled_at: Option<Instant>,
     pub snapshot: Option<Arc<Snapshot>>,
     pub failed: bool,
     pub persistent_conflict: Option<Ipv4Addr>,
@@ -30,19 +50,44 @@ impl Sample {
     ) -> bool {
         let conflict = snapshot.as_ref().and_then(Snapshot::local_ipv4_conflict);
         let conflict_changed = self.update_conflict(conflict, now);
+        let rates_changed = self.update_rates(snapshot.as_ref(), now);
         let failed = snapshot.is_none();
         let snapshot = snapshot.filter(|next| Some(next) != self.snapshot.as_deref());
         let punches = punches.filter(|next| next != self.punches.as_ref());
-        let changed =
-            conflict_changed || failed != self.failed || snapshot.is_some() || punches.is_some();
+        let changed = rates_changed
+            || conflict_changed
+            || failed != self.failed
+            || snapshot.is_some()
+            || punches.is_some();
         self.failed = failed;
         if let Some(snapshot) = snapshot {
+            if snapshot.joined() {
+                self.joined_at.get_or_insert_with(|| (SystemTime::now(), now));
+            } else {
+                self.joined_at = None;
+            }
             self.snapshot = Some(Arc::new(snapshot));
         }
         if let Some(punches) = punches {
             self.punches = Arc::new(punches);
         }
         changed
+    }
+
+    fn update_rates(&mut self, next: Option<&Snapshot>, now: Instant) -> bool {
+        let rates = match (self.snapshot.as_deref(), self.sampled_at, next) {
+            (Some(before), Some(at), Some(after)) => {
+                inspect::link_rates(before, after, now.duration_since(at))
+            }
+            _ => PeerRates::new(),
+        };
+        self.sampled_at = next.map(|_| now);
+        if *self.peer_rates == rates {
+            return false;
+        }
+        self.rates = inspect::total_rates(&rates);
+        self.peer_rates = Arc::new(rates);
+        true
     }
 
     fn update_conflict(&mut self, ip: Option<Ipv4Addr>, now: Instant) -> bool {
@@ -87,8 +132,10 @@ impl Monitor {
                 query_json(cmd, rpc, args)
             };
             let mut next_stats = Instant::now();
+            let mut manual = false;
             loop {
                 let snapshot = query(&["peer"]).and_then(|data| parse_peers(&data));
+                let now = Instant::now();
                 let punches = snapshot.as_ref().and_then(|view| {
                     let local_id = view.local()?.id?;
                     if Instant::now() < next_stats || !view.visible_peers().any(Peer::is_relay) {
@@ -100,16 +147,24 @@ impl Monitor {
                 let Some(sample) = shared.upgrade() else {
                     break;
                 };
-                let changed = sample.lock().unwrap().update(snapshot, punches, Instant::now());
+                let mut current = sample.lock().unwrap();
+                let changed = current.update(snapshot, punches, now);
+                if manual {
+                    current.manual =
+                        Refresh::Finished { at: Instant::now(), success: !current.failed };
+                }
+                drop(current);
                 drop(sample);
-                if changed && let Some(wake) = &wake {
+                if (changed || manual)
+                    && let Some(wake) = &wake
+                {
                     wake();
                 }
-                if requests.recv_timeout(Duration::from_secs(1))
-                    == Err(mpsc::RecvTimeoutError::Disconnected)
-                {
-                    break;
-                }
+                manual = match requests.recv_timeout(Duration::from_secs(1)) {
+                    Ok(()) => true,
+                    Err(mpsc::RecvTimeoutError::Timeout) => false,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                };
             }
         })?;
         Ok(Self { refresh, sample })
@@ -120,7 +175,10 @@ impl Monitor {
     }
 
     pub fn refresh_now(&self) {
-        let _ = self.refresh.try_send(());
+        let mut sample = self.sample.lock().unwrap();
+        if sample.manual != Refresh::Pending && self.refresh.try_send(()).is_ok() {
+            sample.manual = Refresh::Pending;
+        }
     }
 }
 

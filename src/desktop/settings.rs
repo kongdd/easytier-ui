@@ -45,7 +45,7 @@ impl Panel {
             return;
         }
         self.rustdesk.poll(context);
-        let modal = egui::Modal::new(egui::Id::new("settings"))
+        let modal = egui::Modal::new(egui::Id::unique("settings"))
             .backdrop_color(Color32::from_rgba_unmultiplied(20, 38, 66, 112))
             .frame(theme::card().corner_radius(16).inner_margin(24).shadow(egui::Shadow {
                 offset: [0, 10],

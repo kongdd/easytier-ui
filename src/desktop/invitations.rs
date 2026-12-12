@@ -8,14 +8,19 @@ use easytier_ui::{
     },
 };
 use eframe::egui;
-use std::{io, sync::mpsc, thread};
+use std::{
+    io,
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
 
 #[derive(Default)]
 pub(super) struct Panel {
     inbox: Option<Inbox>,
     prompt: Option<Invitation>,
     delivery: Option<mpsc::Receiver<io::Result<()>>>,
-    message: Option<String>,
+    message: Option<(String, Instant)>,
     receive_error: Option<String>,
 }
 
@@ -32,49 +37,53 @@ impl Panel {
         }) {
             Ok(_) => {
                 self.delivery = Some(rx);
-                self.message = Some("正在发送远程邀请…".into());
+                self.message = None;
             }
-            Err(err) => self.message = Some(format!("无法发送邀请：{err}")),
+            Err(err) => self.notify(format!("无法发送邀请：{err}")),
         }
     }
 
     pub(super) fn copy(&mut self, context: &egui::Context, target: Targets) {
         context.copy_text(target.invitation());
-        self.message = Some("邀请文字已复制，请手动发给对方。".into());
+        self.notify("邀请文字已复制，请手动发给对方。".into());
+        context.request_repaint();
+    }
+
+    fn notify(&mut self, message: String) {
+        self.message = Some((message, Instant::now() + Duration::from_secs(5)));
     }
 
     pub(super) fn feedback(&mut self, ui: &mut egui::Ui) {
         self.poll_delivery();
-        if let Some(message) = &self.message {
-            theme::hint(ui, message);
+        let anchor = egui::Align2::CENTER_BOTTOM;
+        if let Some((message, until)) = &self.message
+            && let Some(delay) = until.checked_duration_since(Instant::now())
+        {
+            ui.ctx().request_repaint_after(delay);
+            theme::feedback(ui.ctx(), anchor, message, theme::INK);
+        } else if self.delivery.is_some() {
+            theme::feedback(ui.ctx(), anchor, "正在发送远程邀请…", theme::BLUE);
         }
         if let Some(error) = &self.receive_error {
             theme::notice(ui, error);
         }
     }
 
-    pub(super) fn show(
-        &mut self,
-        context: &egui::Context,
-        view: Option<&Snapshot>,
-    ) -> io::Result<()> {
+    pub(super) fn show(&mut self, context: &egui::Context, view: Option<&Snapshot>) {
         let Some((view, ip)) = view.and_then(|view| Some((view, local_ip(view)?))) else {
             *self = Self::default();
-            return Ok(());
+            return;
         };
         self.ensure_inbox(ip);
-        let Some((peer, targets)) = self.poll_invite(context, view) else {
-            return Ok(());
-        };
-        let modal = egui::Modal::new(egui::Id::new("remote-invite"))
+        let Some((peer, targets)) = self.poll_invite(context, view) else { return };
+        let modal = egui::Modal::new(egui::Id::unique("remote-invite"))
             .show(context, |ui| prompt(ui, &peer.hostname, &peer.ip));
         if modal.inner.is_some() || modal.should_close() {
             self.prompt = None;
         }
         if modal.inner == Some(true) {
-            targets.request_approval()?;
+            super::handoff::open(context, targets, Targets::request_approval);
         }
-        Ok(())
     }
 
     fn ensure_inbox(&mut self, ip: std::net::Ipv4Addr) {
@@ -97,7 +106,7 @@ impl Panel {
 
     fn poll_delivery(&mut self) {
         let Some(delivery) = &self.delivery else { return };
-        self.message = Some(match delivery.try_recv() {
+        self.notify(match delivery.try_recv() {
             Ok(Ok(())) => "邀请已送达，等待对方接受。".into(),
             Ok(Err(err)) => {
                 format!("邀请未能送达：{err}。请确认对方已打开新版 EasyTier UI 并连接同一组网。")
